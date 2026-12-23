@@ -1,0 +1,82 @@
+name: Windows installer
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-installer-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and package x64 MSIX
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.88.0
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.88.0
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-msix
+
+      - name: Check formatting, tests, and Windows target
+        shell: pwsh
+        run: |
+          cargo fmt --all -- --check
+          cargo test -p stremio-core-rs --target x86_64-pc-windows-msvc
+          cargo check --workspace --target x86_64-pc-windows-msvc
+
+      - name: Build release executable
+        shell: pwsh
+        run: cargo build -p stremio-winui --target x86_64-pc-windows-msvc --release
+
+      - name: Package and sign MSIX
+        shell: pwsh
+        env:
+          MSIX_PFX_BASE64: ${{ secrets.MSIX_PFX_BASE64 }}
+          MSIX_PFX_PASSWORD: ${{ secrets.MSIX_PFX_PASSWORD }}
+        run: |
+          $parameters = @{
+            TargetTriple = 'x86_64-pc-windows-msvc'
+            OutputDirectory = 'artifacts'
+          }
+          $temporaryPfx = $null
+          try {
+            if ($env:MSIX_PFX_BASE64) {
+              $temporaryPfx = [System.IO.Path]::GetTempFileName()
+              $bytes = [Convert]::FromBase64String($env:MSIX_PFX_BASE64)
+              [System.IO.File]::WriteAllBytes($temporaryPfx, $bytes)
+              $parameters.PfxPath = $temporaryPfx
+              $parameters.PfxPassword = $env:MSIX_PFX_PASSWORD
+            }
+            & ./packaging/build-msix.ps1 @parameters
+          }
+          finally {
+            if ($temporaryPfx -and (Test-Path $temporaryPfx)) {
+              Remove-Item -Force $temporaryPfx
+            }
+          }
+
+      - name: Upload Windows installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: stremio-rs-windows-x64-msix
+          path: |
+            artifacts/*.msix
+            artifacts/*.cer
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
