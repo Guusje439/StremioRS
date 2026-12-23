@@ -1,0 +1,53 @@
+[package]
+name = "stremio-winui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+stremio-core-rs = { path = "../core" }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+# Windows / WinUI 3
+windows = { version = "0.37", features = [
+    "implement",
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_System_WinRT",
+    "Win32_System_Com",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_HiDpi",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Foundation",
+    "Foundation_Collections",
+    "UI",
+    "UI_Composition",
+    "UI_Xaml_Interop",
+    "ApplicationModel",
+    "ApplicationModel_Activation",
+    "Graphics",
+] }
+windows-app = { git = "https://github.com/microsoft/windows-app-rs", rev = "52afa56f582e84601b69237431239b5b3ac1c071", features = [
+    "implement",
+    "WindowsAppSdk_Foundation",
+    "UI_Dispatching",
+    "UI_Xaml_Controls_Primitives",
+    "UI_Xaml_XamlTypeInfo",
+    "UI_Xaml_Markup",
+    "UI_Xaml_Media_Imaging",
+    "UI_Xaml_Hosting",
+] }
+
+[build-dependencies]
+embed-manifest = "1.5"
