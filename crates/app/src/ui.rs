@@ -89,7 +89,6 @@ struct PlayerUiHandles {
     elapsed_tb: mxc::TextBlock,
     duration_tb: mxc::TextBlock,
     play_pause_btn: mxc::Button,
-    syncing_seek: bool,
     last_playing: Option<bool>,
     poller_alive: Arc<AtomicBool>,
 }
@@ -99,6 +98,8 @@ impl Drop for PlayerUiHandles {
         self.poller_alive.store(false, Ordering::Relaxed);
     }
 }
+
+static SYNCING_SEEK: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static UI: RefCell<Option<UiHandles>> = RefCell::new(None);
@@ -2459,9 +2460,7 @@ fn build_player_page(
         Bottom: 0.0,
     })?;
     let seek_handler = RangeBaseValueChangedEventHandler::new(move |_sender, args| {
-        let is_syncing =
-            PLAYER_UI.with(|slot| slot.borrow().as_ref().map(|p| p.syncing_seek).unwrap_or(false));
-        if is_syncing {
+        if SYNCING_SEEK.load(Ordering::SeqCst) {
             return Ok(());
         }
         if let Some(args) = args {
@@ -2647,7 +2646,6 @@ fn build_player_page(
             elapsed_tb,
             duration_tb,
             play_pause_btn,
-            syncing_seek: false,
             last_playing: Some(true),
             poller_alive,
         });
@@ -2678,14 +2676,14 @@ fn tick_player_ui() {
         let Some(ui) = guard.as_mut() else {
             return;
         };
-        ui.syncing_seek = true;
+        SYNCING_SEEK.store(true, Ordering::SeqCst);
         if dur > 1.0 {
             let _ = ui.seek_slider.SetMaximum(dur);
             let _ = set_slider_value(&ui.seek_slider, pos.min(dur));
             let _ = ui.duration_tb.SetText(&h(&format_duration(dur)));
         }
         let _ = ui.elapsed_tb.SetText(&h(&format_duration(pos)));
-        ui.syncing_seek = false;
+        SYNCING_SEEK.store(false, Ordering::SeqCst);
 
         if ui.last_playing != Some(is_playing) {
             ui.last_playing = Some(is_playing);
