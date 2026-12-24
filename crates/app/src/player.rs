@@ -19,7 +19,7 @@ use windows::Win32::Graphics::Direct3D11on12::{
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET,
 };
-use windows::Win32::Graphics::Dxgi::{IDXGISurface, IDXGISwapChain3};
+use windows::Win32::Graphics::Dxgi::{IDXGISurface, IDXGISwapChain3, DXGI_MATRIX_3X2_F};
 use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11SurfaceFromDXGISurface;
 use windows_app::Microsoft::UI::Xaml::Controls::SwapChainPanel;
 
@@ -68,7 +68,7 @@ impl Dx12FrameSink {
 }
 
 struct Dx12VideoPlayer {
-    _dx12: Dx12SwapChain,
+    dx12: Dx12SwapChain,
     _d3d11_device: ID3D11Device,
     media_player: MediaPlayer,
     current_url: String,
@@ -155,7 +155,7 @@ impl Dx12VideoPlayer {
             media_player.VideoFrameAvailable(&frame_handler)?;
 
             Ok(Self {
-                _dx12: dx12,
+                dx12,
                 _d3d11_device: d3d11_device,
                 media_player,
                 current_url: String::new(),
@@ -269,6 +269,40 @@ pub fn toggle_mute() -> bool {
         let _ = player.media_player.SetIsMuted(player.muted);
         player.muted
     })
+}
+
+pub fn update_viewport(width: f64, height: f64, scale_x: f32, scale_y: f32) {
+    if width <= 1.0 || height <= 1.0 {
+        return;
+    }
+    NATIVE_PLAYER.with(|slot| {
+        let guard = slot.borrow();
+        let Some(player) = guard.as_ref() else {
+            return;
+        };
+        // DXGI composition swap chain maps backbuffer pixels to SwapChainPanel coordinates via matrix transform.
+        let sx = (width as f32 * scale_x.max(1.0)) / crate::dx12::WIDTH as f32;
+        let sy = (height as f32 * scale_y.max(1.0)) / crate::dx12::HEIGHT as f32;
+        // Preserve 16:9 aspect ratio and center letterbox/pillarbox inside the panel.
+        let uniform = sx.min(sy).max(0.01);
+        let rendered_w = crate::dx12::WIDTH as f32 * uniform;
+        let rendered_h = crate::dx12::HEIGHT as f32 * uniform;
+        let panel_w = width as f32 * scale_x.max(1.0);
+        let panel_h = height as f32 * scale_y.max(1.0);
+        let offset_x = ((panel_w - rendered_w) * 0.5).max(0.0);
+        let offset_y = ((panel_h - rendered_h) * 0.5).max(0.0);
+        let matrix = DXGI_MATRIX_3X2_F {
+            _11: uniform / scale_x.max(1.0),
+            _12: 0.0,
+            _21: 0.0,
+            _22: uniform / scale_y.max(1.0),
+            _31: offset_x / scale_x.max(1.0),
+            _32: offset_y / scale_y.max(1.0),
+        };
+        unsafe {
+            let _ = player.dx12.swap_chain.SetMatrixTransform(&matrix);
+        }
+    });
 }
 
 pub fn shutdown() {

@@ -169,7 +169,9 @@ fn run() -> Result<()> {
         let _ = Application::compose(app)?;
         Ok(())
     }));
+    ui::shutdown_ui();
     player::shutdown();
+    dx12::shutdown();
     if let Some(bootstrap) = bootstrap {
         bootstrap.uninitialize();
     }

@@ -85,6 +85,22 @@ thread_local! {
         RefCell::new(HashMap::new());
 }
 
+/// Releases all WinUI/WinRT COM handles stored in thread-local state before WinUI/COM shutdown.
+/// Prevents `combase.dll` access violations when thread-locals drop after `Application::Start`.
+pub fn shutdown_ui() {
+    player::shutdown();
+    crate::dx12::shutdown();
+    IMAGE_CACHE.with(|cache| cache.borrow_mut().clear());
+    UI.with(|ui| {
+        if let Some(mut handles) = ui.borrow_mut().take() {
+            if let Some(backdrop) = handles.backdrop.as_mut() {
+                backdrop.close();
+            }
+            handles.backdrop = None;
+        }
+    });
+}
+
 impl App {
     pub fn new(store: Arc<AppStore>) -> Result<Self> {
         Ok(Self {
@@ -162,9 +178,8 @@ impl IApplicationOverrides_Impl for App {
         let store_close = Arc::clone(&self.store);
         let closed_handler =
             TypedEventHandler::<IInspectable, WindowEventArgs>::new(move |_sender, _args| {
-                player::shutdown();
                 UI.with(|ui| {
-                    if let Some(handles) = ui.borrow_mut().as_mut() {
+                    if let Some(handles) = ui.borrow().as_ref() {
                         if let Some(app_win) = handles.app_window.as_ref() {
                             if let Some(size) = current_window_size(app_win) {
                                 store_close.dispatch(AppAction::UpdatePreferences {
@@ -174,11 +189,9 @@ impl IApplicationOverrides_Impl for App {
                                 });
                             }
                         }
-                        if let Some(backdrop) = handles.backdrop.as_mut() {
-                            backdrop.close();
-                        }
                     }
                 });
+                shutdown_ui();
                 Ok(())
             });
         let _ = window.Closed(&closed_handler);
@@ -192,7 +205,9 @@ impl IApplicationOverrides_Impl for App {
                 Ok(())
             }));
         }));
-        render_state(initial_state)?;
+        // Always render a fresh snapshot taken AFTER `subscribe` so concurrent Bootstrap
+        // updates that completed during window creation are never missed.
+        render_state(self.store.snapshot())?;
 
         *self.window.borrow_mut() = Some(window.clone());
         window.Activate()?;
@@ -280,7 +295,7 @@ fn build_shell(
         (84.0, mux::GridUnitType::Pixel),  // Emblem aligned over left rail
         (170.0, mux::GridUnitType::Pixel), // Back + StremioRS title
         (1.0, mux::GridUnitType::Star),    // Centered Search bar + drag area
-        (180.0, mux::GridUnitType::Pixel), // Status + Fullscreen + Account icons
+        (240.0, mux::GridUnitType::Pixel), // Status + Fullscreen + Account icons
         (150.0, mux::GridUnitType::Pixel), // Native Windows 11 Min/Max/Close reserve
     ] {
         let cd = mxc::ColumnDefinition::new()?;
@@ -291,10 +306,11 @@ fn build_shell(
         top_cols.Append(&cd)?;
     }
 
-    // Dedicated drag strip occupying the title bar background
+    // Dedicated drag strip spanning behind the entire top bar so any empty area drags & snaps the window.
     let drag_region = mxc::Grid::new()?;
     drag_region.SetBackground(&solid_brush(SURFACE_TRANSPARENT)?)?;
-    mxc::Grid::SetColumn(&drag_region, 4)?;
+    mxc::Grid::SetColumn(&drag_region, 0)?;
+    mxc::Grid::SetColumnSpan(&drag_region, 5)?;
     top_bar.Children()?.Append(&drag_region)?;
 
     // Col 0: StremioRS purple emblem
@@ -399,7 +415,9 @@ fn build_shell(
 
     let status_text = styled_text("Ready", 11.0, TEXT_MUTED, None)?;
     status_text.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
-    status_text.SetMaxWidth(92.0)?;
+    status_text.SetMaxWidth(150.0)?;
+    status_text.SetMaxLines(1)?;
+    status_text.SetTextTrimming(mux::TextTrimming::CharacterEllipsis)?;
     right_actions.Children()?.Append(&status_text)?;
 
     let fs_btn = icon_circle_button(mxc::Symbol::FullScreen)?;
@@ -726,7 +744,8 @@ fn render_state(state: AppState) -> Result<()> {
         };
 
         // Lightweight chrome updates (no page tree rebuild).
-        handles.status_text.SetText(&h(&state.status))?;
+        let clean_status = single_line(&state.status);
+        handles.status_text.SetText(&h(&clean_status))?;
         let _ = handles.loading_bar.SetVisibility(if state.loading {
             mux::Visibility::Visible
         } else {
@@ -905,6 +924,7 @@ fn build_continue_watching_row(
 
 fn build_continue_card(item: &LibraryItem, store: &Arc<AppStore>) -> Result<mux::UIElement> {
     let btn = mxc::Button::new()?;
+    btn.SetVerticalAlignment(mux::VerticalAlignment::Top)?;
     btn.SetPadding(mux::Thickness {
         Left: 0.0,
         Top: 0.0,
@@ -1260,7 +1280,7 @@ fn build_discover_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::U
     // Poster grid
     let grid_scroll = mxc::ScrollViewer::new()?;
     grid_scroll.SetVerticalScrollBarVisibility(mxc::ScrollBarVisibility::Auto)?;
-    grid_scroll.SetHorizontalScrollBarVisibility(mxc::ScrollBarVisibility::Disabled)?;
+    grid_scroll.SetHorizontalScrollBarVisibility(mxc::ScrollBarVisibility::Auto)?;
     mxc::Grid::SetRow(&grid_scroll, 1)?;
 
     let grid_stack = mxc::StackPanel::new()?;
@@ -1291,7 +1311,7 @@ fn build_discover_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::U
             .Append(&muted_text("No titles match the current Discover filter.")?)?;
     } else {
         let preview_id = state.discover_preview.as_ref().map(|p| p.id.as_str());
-        for chunk in all_items.chunks(4) {
+        for chunk in all_items.chunks(6) {
             let row = mxc::StackPanel::new()?;
             row.SetOrientation(mxc::Orientation::Horizontal)?;
             row.SetSpacing(14.0)?;
@@ -1358,10 +1378,10 @@ fn build_discover_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::U
         preview_stack.Children()?.Append(&title)?;
 
         let mut facts = Vec::new();
-        if let Some(y) = &preview.release_info {
-            facts.push(y.clone());
+        if let Some(y) = non_empty(preview.release_info.as_deref()) {
+            facts.push(y.to_string());
         }
-        if let Some(r) = &preview.imdb_rating {
+        if let Some(r) = non_empty(preview.imdb_rating.as_deref()) {
             facts.push(format!("★ {r}"));
         }
         if !preview.genres.is_empty() {
@@ -1912,13 +1932,13 @@ fn build_detail_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
     info_stack.Children()?.Append(&name_tb)?;
 
     let mut facts: Vec<String> = Vec::new();
-    if let Some(y) = &meta.release_info {
-        facts.push(y.clone());
+    if let Some(y) = non_empty(meta.release_info.as_deref()) {
+        facts.push(y.to_string());
     }
-    if let Some(rt) = &meta.runtime {
-        facts.push(rt.clone());
+    if let Some(rt) = non_empty(meta.runtime.as_deref()) {
+        facts.push(rt.to_string());
     }
-    if let Some(r) = &meta.imdb_rating {
+    if let Some(r) = non_empty(meta.imdb_rating.as_deref()) {
         facts.push(format!("★ IMDb {r}"));
     }
     if !facts.is_empty() {
@@ -2250,7 +2270,7 @@ fn build_player_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
     let stream_label = state
         .active_stream
         .as_ref()
-        .map(|s| s.display_title())
+        .map(|s| single_line(&s.display_title()))
         .unwrap_or_else(|| "DirectX 12 Stream".to_string());
 
     // Top player bar
@@ -2291,7 +2311,7 @@ fn build_player_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
     top_bar.Children()?.Append(&top_stack)?;
     root.Children()?.Append(&top_bar)?;
 
-    // Center full-area DirectX 12 SwapChainPanel
+    // Center full-area DirectX 12 SwapChainPanel with automatic aspect-preserving GPU matrix scaling
     let playback_panel = mxc::SwapChainPanel::new()?;
     playback_panel.SetHorizontalAlignment(mux::HorizontalAlignment::Stretch)?;
     playback_panel.SetVerticalAlignment(mux::VerticalAlignment::Stretch)?;
@@ -2313,6 +2333,33 @@ fn build_player_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
         if let Err(err) = player::attach_and_play(&playback_panel, play_url, title_str, poster) {
             tracing::warn!("DirectX 12 MediaPlayer fallback to DX12 clear surface: {err}");
             let _ = crate::dx12::attach(&playback_panel);
+        } else {
+            let size_handler = mux::SizeChangedEventHandler::new(move |sender, args| {
+                if let Some(args) = args {
+                    if let Ok(sz) = args.NewSize() {
+                        let (sx, sy) = sender
+                            .as_ref()
+                            .and_then(|s| s.cast::<mxc::SwapChainPanel>().ok())
+                            .map(|p| {
+                                (
+                                    p.CompositionScaleX().unwrap_or(1.0),
+                                    p.CompositionScaleY().unwrap_or(1.0),
+                                )
+                            })
+                            .unwrap_or((1.0, 1.0));
+                        player::update_viewport(sz.Width as f64, sz.Height as f64, sx, sy);
+                    }
+                }
+                Ok(())
+            });
+            let _ = playback_panel.SizeChanged(&size_handler);
+
+            // Also apply initial viewport fit right away using current window bounds.
+            let sx = playback_panel.CompositionScaleX().unwrap_or(1.0);
+            let sy = playback_panel.CompositionScaleY().unwrap_or(1.0);
+            let init_w = (state.preferences.window_width as f64).max(960.0);
+            let init_h = ((state.preferences.window_height as f64) - 170.0).max(540.0);
+            player::update_viewport(init_w, init_h, sx, sy);
         }
     } else {
         let _ = crate::dx12::attach(&playback_panel);
@@ -2701,6 +2748,7 @@ fn build_poster_card(
     click_mode: Option<PosterClickMode>,
 ) -> Result<mux::UIElement> {
     let btn = mxc::Button::new()?;
+    btn.SetVerticalAlignment(mux::VerticalAlignment::Top)?;
     btn.SetPadding(mux::Thickness {
         Left: 6.0,
         Top: 6.0,
@@ -2748,15 +2796,21 @@ fn build_poster_card(
     let name = styled_text(&item.name, 13.0, TEXT_PRIMARY, Some(FONT_SEMIBOLD))?;
     name.SetTextWrapping(mux::TextWrapping::WrapWholeWords)?;
     name.SetMaxLines(2)?;
+    name.SetHeight(36.0)?;
+    name.SetTextTrimming(mux::TextTrimming::CharacterEllipsis)?;
     card.Children()?.Append(&name)?;
 
-    let meta_text = match (&item.release_info, &item.imdb_rating) {
+    let meta_text = match (
+        non_empty(item.release_info.as_deref()),
+        non_empty(item.imdb_rating.as_deref()),
+    ) {
         (Some(y), Some(r)) => format!("{y}  •  ★ {r}"),
-        (Some(y), None) => y.clone(),
+        (Some(y), None) => y.to_string(),
         (None, Some(r)) => format!("★ {r}"),
         _ => String::new(),
     };
     let meta_line = styled_text(&meta_text, 11.0, TEXT_MUTED, None)?;
+    meta_line.SetHeight(16.0)?;
     card.Children()?.Append(&meta_line)?;
 
     btn.SetContent(&card)?;
@@ -2902,6 +2956,19 @@ fn filter_chip(label: &str, active: bool) -> Result<mxc::Button> {
         BORDER_SUBTLE
     })?)?;
     Ok(btn)
+}
+
+fn non_empty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn single_line(value: &str) -> String {
+    value
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 fn capitalize(value: &str) -> String {

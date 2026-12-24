@@ -9,8 +9,8 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows_app::Microsoft::UI::Xaml::Controls::SwapChainPanel;
 use windows_app::Microsoft::UI::Xaml::Media::ISwapChainPanelNative;
 
-pub const WIDTH: u32 = 1280;
-pub const HEIGHT: u32 = 720;
+pub const WIDTH: u32 = 1920;
+pub const HEIGHT: u32 = 1080;
 pub const BUFFER_COUNT: u32 = 2;
 
 thread_local! {
@@ -22,6 +22,13 @@ pub fn attach(panel: &SwapChainPanel) -> Result<()> {
     let surface = Dx12SwapChain::new(panel)?;
     FALLBACK_SURFACE.with(|slot| *slot.borrow_mut() = Some(surface));
     Ok(())
+}
+
+/// Releases any retained fallback DirectX 12 surface before WinRT/WinUI shutdown.
+pub fn shutdown() {
+    FALLBACK_SURFACE.with(|slot| {
+        let _ = slot.borrow_mut().take();
+    });
 }
 
 /// Core DirectX 12 presentation surface bound directly to a WinUI 3 `SwapChainPanel`.
