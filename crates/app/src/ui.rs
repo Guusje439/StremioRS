@@ -414,7 +414,7 @@ fn build_shell(
     mxc::Grid::SetColumn(&search_box, 2)?;
     top_bar.Children()?.Append(&search_box)?;
 
-    // Col 3: Compact status + Fullscreen + Account buttons
+    // Col 3: Compact status + Account button
     let right_actions = mxc::StackPanel::new()?;
     right_actions.SetOrientation(mxc::Orientation::Horizontal)?;
     right_actions.SetSpacing(8.0)?;
@@ -429,30 +429,10 @@ fn build_shell(
 
     let status_text = styled_text("Ready", 11.0, TEXT_MUTED, None)?;
     status_text.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
-    status_text.SetMaxWidth(150.0)?;
+    status_text.SetMaxWidth(175.0)?;
     status_text.SetMaxLines(1)?;
     status_text.SetTextTrimming(mux::TextTrimming::CharacterEllipsis)?;
     right_actions.Children()?.Append(&status_text)?;
-
-    let fs_btn = fluent_icon_button(
-        mxc::Symbol::FullScreen,
-        34.0,
-        "Toggle Fullscreen",
-        "Toggle Fullscreen (F11)",
-    )?;
-    attach_accelerator(&fs_btn, VirtualKey::F11, VirtualKeyModifiers::None, None);
-    let fs_handler = mux::RoutedEventHandler::new(move |_s, _a| {
-        UI.with(|ui| {
-            if let Some(handles) = ui.borrow().as_ref() {
-                if let Some(app_win) = handles.app_window.as_ref() {
-                    let _ = toggle_fullscreen(app_win);
-                }
-            }
-        });
-        Ok(())
-    });
-    fs_btn.Click(&fs_handler)?;
-    right_actions.Children()?.Append(&fs_btn)?;
 
     let acct_btn = fluent_icon_button(
         mxc::Symbol::Contact,
@@ -858,7 +838,7 @@ fn build_board_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIEl
     scroll.SetHorizontalScrollBarVisibility(mxc::ScrollBarVisibility::Disabled)?;
 
     let stack = mxc::StackPanel::new()?;
-    stack.SetSpacing(24.0)?;
+    stack.SetSpacing(12.0)?;
     stack.SetMargin(mux::Thickness {
         Left: 28.0,
         Top: 22.0,
@@ -928,6 +908,12 @@ fn build_continue_watching_row(
     let row = mxc::StackPanel::new()?;
     row.SetOrientation(mxc::Orientation::Horizontal)?;
     row.SetSpacing(14.0)?;
+    row.SetMargin(mux::Thickness {
+        Left: 0.0,
+        Top: 0.0,
+        Right: 0.0,
+        Bottom: 20.0,
+    })?;
 
     for item in items.iter().take(12) {
         let card = build_continue_card(item, store)?;
@@ -1076,6 +1062,12 @@ fn build_board_catalog_row(
     let row = mxc::StackPanel::new()?;
     row.SetOrientation(mxc::Orientation::Horizontal)?;
     row.SetSpacing(14.0)?;
+    row.SetMargin(mux::Thickness {
+        Left: 0.0,
+        Top: 0.0,
+        Right: 0.0,
+        Bottom: 20.0,
+    })?;
 
     for item in catalog.items.iter().take(20) {
         let card = build_poster_card(item, &catalog.r#type, false, store, None)?;
@@ -1242,15 +1234,22 @@ fn build_discover_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::U
     }
     filters.Children()?.Append(&primary_filters)?;
 
-    // Row 2: Genre chips
+    // Row 2: Genre chips (with dedicated bottom clearance so the horizontal scrollbar never overlaps chips)
     let genres = state.available_discover_genres();
     if !genres.is_empty() {
         let genre_scroll = mxc::ScrollViewer::new()?;
         genre_scroll.SetHorizontalScrollBarVisibility(mxc::ScrollBarVisibility::Auto)?;
         genre_scroll.SetVerticalScrollBarVisibility(mxc::ScrollBarVisibility::Disabled)?;
+        genre_scroll.SetMinHeight(56.0)?;
         let genre_row = mxc::StackPanel::new()?;
         genre_row.SetOrientation(mxc::Orientation::Horizontal)?;
         genre_row.SetSpacing(6.0)?;
+        genre_row.SetMargin(mux::Thickness {
+            Left: 0.0,
+            Top: 0.0,
+            Right: 0.0,
+            Bottom: 20.0,
+        })?;
 
         let all_btn = filter_chip("All Genres", state.discover_genre.is_none())?;
         let store_all = Arc::clone(store);
@@ -2095,9 +2094,16 @@ fn build_detail_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
         let season_scroll = mxc::ScrollViewer::new()?;
         season_scroll.SetHorizontalScrollBarVisibility(mxc::ScrollBarVisibility::Auto)?;
         season_scroll.SetVerticalScrollBarVisibility(mxc::ScrollBarVisibility::Disabled)?;
+        season_scroll.SetMinHeight(56.0)?;
         let season_row = mxc::StackPanel::new()?;
         season_row.SetOrientation(mxc::Orientation::Horizontal)?;
         season_row.SetSpacing(8.0)?;
+        season_row.SetMargin(mux::Thickness {
+            Left: 0.0,
+            Top: 0.0,
+            Right: 0.0,
+            Bottom: 20.0,
+        })?;
 
         let active_season = state.selected_season.unwrap_or(seasons[0]);
         for season in &seasons {
