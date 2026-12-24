@@ -1052,7 +1052,7 @@ fn build_board_catalog_row(
     Ok(panel.cast()?)
 }
 
-fn row_header<F: Fn() + 'static>(
+fn row_header<F: Fn() + Send + 'static>(
     title: &str,
     action_label: &str,
     on_action: F,
