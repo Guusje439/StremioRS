@@ -16,9 +16,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Direct3D11on12::{
     D3D11On12CreateDevice, ID3D11On12Device, D3D11_RESOURCE_FLAGS,
 };
-use windows::Win32::Graphics::Direct3D12::{
-    D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET,
-};
+use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_PRESENT;
 use windows::Win32::Graphics::Dxgi::{IDXGISurface, IDXGISwapChain3, DXGI_MATRIX_3X2_F};
 use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11SurfaceFromDXGISurface;
 use windows_app::Microsoft::UI::Xaml::Controls::SwapChainPanel;
@@ -35,7 +33,7 @@ struct Dx12FrameSink {
     swap_chain: IDXGISwapChain3,
     d3d11on12: ID3D11On12Device,
     d3d11_context: ID3D11DeviceContext,
-    wrapped_buffers: Vec<ID3D11Resource>,
+    wrapped_buffers: Vec<[Option<ID3D11Resource>; 1]>,
     surfaces: Vec<IDirect3DSurface>,
 }
 
@@ -47,21 +45,22 @@ impl Dx12FrameSink {
     fn copy_and_present(&self, mp: &MediaPlayer) {
         unsafe {
             let index = self.swap_chain.GetCurrentBackBufferIndex() as usize;
-            let Some(wrapped) = self.wrapped_buffers.get(index) else {
+            let Some(resources) = self.wrapped_buffers.get(index) else {
                 return;
             };
             let Some(surface) = self.surfaces.get(index) else {
                 return;
             };
 
-            let resources = [Some(wrapped.clone())];
-            self.d3d11on12.AcquireWrappedResources(&resources);
+            self.d3d11on12.AcquireWrappedResources(resources);
             let copied = mp.CopyFrameToVideoSurface(surface).is_ok();
-            self.d3d11on12.ReleaseWrappedResources(&resources);
-            // Flush submits directly into the underlying DirectX 12 command queue.
-            self.d3d11_context.Flush();
+            self.d3d11on12.ReleaseWrappedResources(resources);
             if copied {
-                let _ = self.swap_chain.Present(1, 0);
+                // Flush directly onto the DirectX 12 queue and present with SyncInterval=0 so
+                // Media Foundation's paced video clock never stalls waiting for VSync while DWM
+                // composes the FLIP_DISCARD swap chain tear-free.
+                self.d3d11_context.Flush();
+                let _ = self.swap_chain.Present(0, 0);
             }
         }
     }
@@ -120,7 +119,7 @@ impl Dx12VideoPlayer {
                 d3d11on12.CreateWrappedResource(
                     backbuffer,
                     &flags,
-                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_PRESENT,
                     D3D12_RESOURCE_STATE_PRESENT,
                     &mut wrapped,
                 )?;
@@ -130,7 +129,7 @@ impl Dx12VideoPlayer {
                 let dxgi_surface: IDXGISurface = wrapped.cast()?;
                 let winrt_surface = CreateDirect3D11SurfaceFromDXGISurface(&dxgi_surface)?
                     .cast::<IDirect3DSurface>()?;
-                wrapped_buffers.push(wrapped);
+                wrapped_buffers.push([Some(wrapped)]);
                 surfaces.push(winrt_surface);
             }
 

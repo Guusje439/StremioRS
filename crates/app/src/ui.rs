@@ -38,26 +38,25 @@ const FONT_SEMIBOLD: FontWeight = FontWeight { Weight: 600 };
 const FONT_BOLD: FontWeight = FontWeight { Weight: 700 };
 const MAX_IMAGE_CACHE: usize = 256;
 
-// Default Stremio purple/deep-slate palette adapted as translucent Windows 11 Mica surfaces.
+// Refined Windows 11 Media Player / Fluent dark surfaces tuned for crisp rendering over Mica.
 const SURFACE_TRANSPARENT: u32 = 0x00_00_00_00;
-const SURFACE_TOPBAR: u32 = 0x36_0E_0D_18;
-const SURFACE_RAIL: u32 = 0x4C_10_0F_1B;
-const SURFACE_CARD: u32 = 0x7A_18_17_26;
-const SURFACE_CARD_ELEVATED: u32 = 0x9E_1D_1B_2E;
-const SURFACE_CARD_ACTIVE: u32 = 0xB0_2B_25_4A;
-const SURFACE_POSTER_FALLBACK: u32 = 0xCC_20_1E_30;
-const SURFACE_HERO_SCRIM: u32 = 0xC4_0B_0A_14;
-const SURFACE_PLAYER_BAR: u32 = 0xD8_16_16_20;
-const SURFACE_PLAYER_PILL: u32 = 0xCC_14_14_1E;
-const SURFACE_PLAYER_BTN: u32 = 0x30_FF_FF_FF;
-const BORDER_SUBTLE: u32 = 0x22_FF_FF_FF;
-const BORDER_ACCENT: u32 = 0xE6_7B_5B_F5;
+const SURFACE_TOPBAR: u32 = 0x1A_0E_0E_14;
+const SURFACE_RAIL: u32 = 0x28_11_11_18;
+const SURFACE_CARD: u32 = 0x6E_1E_1E_28;
+const SURFACE_CARD_ELEVATED: u32 = 0x8C_24_24_30;
+const SURFACE_CARD_ACTIVE: u32 = 0x9E_2C_27_46;
+const SURFACE_POSTER_FALLBACK: u32 = 0xCC_1E_1E_28;
+const SURFACE_HERO_SCRIM: u32 = 0xC8_0A_0A_10;
+const SURFACE_PLAYER_TOP: u32 = 0xA8_08_08_0C;
+const SURFACE_PLAYER_DECK: u32 = 0xE2_14_14_1A;
+const BORDER_SUBTLE: u32 = 0x16_FF_FF_FF;
+const BORDER_ACCENT: u32 = 0xCC_8B_6B_FF;
 const STREMIO_PURPLE: u32 = 0xFF_7B_5B_F5;
-const STREMIO_PURPLE_SOFT: u32 = 0x40_7B_5B_F5;
+const STREMIO_PURPLE_SOFT: u32 = 0x34_8B_6B_FF;
 const STREMIO_GREEN: u32 = 0xFF_22_B3_65;
-const TEXT_PRIMARY: u32 = 0xFF_F5_F5_FA;
-const TEXT_SECONDARY: u32 = 0xFF_B6_B4_C8;
-const TEXT_MUTED: u32 = 0xFF_86_84_9A;
+const TEXT_PRIMARY: u32 = 0xFF_F5_F5_F8;
+const TEXT_SECONDARY: u32 = 0xFF_B4_B4_C2;
+const TEXT_MUTED: u32 = 0xFF_84_84_96;
 
 #[implement(IApplicationOverrides, IXamlMetadataProvider)]
 pub struct App {
@@ -90,6 +89,8 @@ struct PlayerUiHandles {
     duration_tb: mxc::TextBlock,
     play_pause_btn: mxc::Button,
     last_playing: Option<bool>,
+    last_elapsed_sec: u64,
+    last_duration_sec: u64,
     poller_alive: Arc<AtomicBool>,
 }
 
@@ -302,25 +303,18 @@ fn build_shell(
     row_defs.Append(&top_row)?;
     row_defs.Append(&body_row)?;
 
-    // Top Bar matching Default Stremio Windows App (Brand + Back | Centered Search | Fullscreen + Account + Win11 Captions)
+    // Clean Windows 11 Mica top bar (borderless Fluent icons + custom StremioRS logo + centered search)
     let top_bar_border = mxc::Border::new()?;
     top_bar_border.SetBackground(&solid_brush(SURFACE_TOPBAR)?)?;
-    top_bar_border.SetBorderBrush(&solid_brush(BORDER_SUBTLE)?)?;
-    top_bar_border.SetBorderThickness(mux::Thickness {
-        Left: 0.0,
-        Top: 0.0,
-        Right: 0.0,
-        Bottom: 1.0,
-    })?;
     mxc::Grid::SetRow(&top_bar_border, 0)?;
 
     let top_bar = mxc::Grid::new()?;
     let top_cols = top_bar.ColumnDefinitions()?;
     for (val, unit) in [
-        (84.0, mux::GridUnitType::Pixel),  // Emblem aligned over left rail
-        (170.0, mux::GridUnitType::Pixel), // Back + StremioRS title
+        (80.0, mux::GridUnitType::Pixel),  // Custom StremioRS logo aligned over left rail
+        (170.0, mux::GridUnitType::Pixel), // Borderless Back + StremioRS title
         (1.0, mux::GridUnitType::Star),    // Centered Search bar + drag area
-        (240.0, mux::GridUnitType::Pixel), // Status + Fullscreen + Account icons
+        (240.0, mux::GridUnitType::Pixel), // Status + borderless Fullscreen & Account
         (150.0, mux::GridUnitType::Pixel), // Native Windows 11 Min/Max/Close reserve
     ] {
         let cd = mxc::ColumnDefinition::new()?;
@@ -338,18 +332,18 @@ fn build_shell(
     mxc::Grid::SetColumnSpan(&drag_region, 5)?;
     top_bar.Children()?.Append(&drag_region)?;
 
-    // Col 0: StremioRS purple emblem
+    // Col 0: Custom StremioRS Fluent app logo button
     let emblem_btn = mxc::Button::new()?;
     emblem_btn.SetWidth(36.0)?;
     emblem_btn.SetHeight(36.0)?;
     emblem_btn.SetPadding(mux::Thickness {
-        Left: 0.0,
-        Top: 0.0,
-        Right: 0.0,
-        Bottom: 0.0,
+        Left: 2.0,
+        Top: 2.0,
+        Right: 2.0,
+        Bottom: 2.0,
     })?;
-    emblem_btn.SetCornerRadius(corner_radius(10.0))?;
-    emblem_btn.SetBackground(&solid_brush(STREMIO_PURPLE)?)?;
+    emblem_btn.SetCornerRadius(corner_radius(8.0))?;
+    emblem_btn.SetBackground(&solid_brush(SURFACE_TRANSPARENT)?)?;
     emblem_btn.SetBorderThickness(mux::Thickness {
         Left: 0.0,
         Top: 0.0,
@@ -358,8 +352,13 @@ fn build_shell(
     })?;
     emblem_btn.SetHorizontalAlignment(mux::HorizontalAlignment::Center)?;
     emblem_btn.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
-    let emblem_icon = mxc::SymbolIcon::CreateInstanceWithSymbol(mxc::Symbol::Play)?;
-    emblem_btn.SetContent(&emblem_icon)?;
+    if let Some(logo_img) = load_local_logo_image(30.0) {
+        emblem_btn.SetContent(&logo_img)?;
+    } else {
+        emblem_btn.SetBackground(&solid_brush(STREMIO_PURPLE)?)?;
+        let emblem_icon = mxc::SymbolIcon::CreateInstanceWithSymbol(mxc::Symbol::Play)?;
+        emblem_btn.SetContent(&emblem_icon)?;
+    }
     let store_home = Arc::clone(store);
     let home_handler = mux::RoutedEventHandler::new(move |_s, _a| {
         store_home.dispatch(AppAction::SetView(View::Board));
@@ -369,33 +368,19 @@ fn build_shell(
     mxc::Grid::SetColumn(&emblem_btn, 0)?;
     top_bar.Children()?.Append(&emblem_btn)?;
 
-    // Col 1: Back button + StremioRS label
+    // Col 1: Borderless Back button + StremioRS label
     let left_nav = mxc::StackPanel::new()?;
     left_nav.SetOrientation(mxc::Orientation::Horizontal)?;
-    left_nav.SetSpacing(10.0)?;
+    left_nav.SetSpacing(8.0)?;
     left_nav.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
     left_nav.SetMargin(mux::Thickness {
-        Left: 8.0,
+        Left: 4.0,
         Top: 0.0,
         Right: 0.0,
         Bottom: 0.0,
     })?;
 
-    let back_btn = mxc::Button::new()?;
-    back_btn.SetWidth(34.0)?;
-    back_btn.SetHeight(34.0)?;
-    back_btn.SetPadding(mux::Thickness {
-        Left: 0.0,
-        Top: 0.0,
-        Right: 0.0,
-        Bottom: 0.0,
-    })?;
-    back_btn.SetCornerRadius(corner_radius(17.0))?;
-    back_btn.SetBackground(&solid_brush(SURFACE_CARD)?)?;
-    back_btn.SetBorderBrush(&solid_brush(BORDER_SUBTLE)?)?;
-    back_btn.SetContent(&mxc::SymbolIcon::CreateInstanceWithSymbol(
-        mxc::Symbol::Back,
-    )?)?;
+    let back_btn = fluent_icon_button(mxc::Symbol::Back, 34.0)?;
     back_btn.SetIsEnabled(false)?;
     let store_back = Arc::clone(store);
     let back_handler = mux::RoutedEventHandler::new(move |_s, _a| {
@@ -405,7 +390,7 @@ fn build_shell(
     back_btn.Click(&back_handler)?;
     left_nav.Children()?.Append(&back_btn)?;
 
-    let brand_title = styled_text("StremioRS", 16.0, TEXT_PRIMARY, Some(FONT_BOLD))?;
+    let brand_title = styled_text("StremioRS", 15.0, TEXT_PRIMARY, Some(FONT_SEMIBOLD))?;
     brand_title.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
     left_nav.Children()?.Append(&brand_title)?;
 
@@ -445,7 +430,7 @@ fn build_shell(
     status_text.SetTextTrimming(mux::TextTrimming::CharacterEllipsis)?;
     right_actions.Children()?.Append(&status_text)?;
 
-    let fs_btn = icon_circle_button(mxc::Symbol::FullScreen)?;
+    let fs_btn = fluent_icon_button(mxc::Symbol::FullScreen, 34.0)?;
     let fs_handler = mux::RoutedEventHandler::new(move |_s, _a| {
         UI.with(|ui| {
             if let Some(handles) = ui.borrow().as_ref() {
@@ -459,7 +444,7 @@ fn build_shell(
     fs_btn.Click(&fs_handler)?;
     right_actions.Children()?.Append(&fs_btn)?;
 
-    let acct_btn = icon_circle_button(mxc::Symbol::Contact)?;
+    let acct_btn = fluent_icon_button(mxc::Symbol::Contact, 34.0)?;
     let store_acct = Arc::clone(store);
     let acct_handler = mux::RoutedEventHandler::new(move |_s, _a| {
         store_acct.dispatch(AppAction::SetView(View::Settings));
@@ -491,17 +476,10 @@ fn build_shell(
     body_cols.Append(&rail_col)?;
     body_cols.Append(&main_col)?;
 
-    // Left slim vertical rail (Board, Discover, Library, Calendar, Addons + bottom Settings)
+    // Left slim vertical rail (Windows 11 Media Player / Stremio icon rail without harsh edges)
     let rail_host = mxc::Border::new()?;
-    rail_host.SetWidth(84.0)?;
+    rail_host.SetWidth(80.0)?;
     rail_host.SetBackground(&solid_brush(SURFACE_RAIL)?)?;
-    rail_host.SetBorderBrush(&solid_brush(BORDER_SUBTLE)?)?;
-    rail_host.SetBorderThickness(mux::Thickness {
-        Left: 0.0,
-        Top: 0.0,
-        Right: 1.0,
-        Bottom: 0.0,
-    })?;
     mxc::Grid::SetColumn(&rail_host, 0)?;
 
     let rail_grid = mxc::Grid::new()?;
@@ -656,29 +634,24 @@ fn rail_button(
 
     let btn = mxc::Button::new()?;
     btn.SetHorizontalAlignment(mux::HorizontalAlignment::Stretch)?;
-    btn.SetHeight(60.0)?;
+    btn.SetHeight(56.0)?;
     btn.SetPadding(mux::Thickness {
         Left: 4.0,
-        Top: 8.0,
+        Top: 6.0,
         Right: 4.0,
-        Bottom: 8.0,
+        Bottom: 6.0,
     })?;
-    btn.SetCornerRadius(corner_radius(10.0))?;
+    btn.SetCornerRadius(corner_radius(6.0))?;
     btn.SetBackground(&solid_brush(if is_active {
         STREMIO_PURPLE_SOFT
     } else {
         SURFACE_TRANSPARENT
     })?)?;
-    btn.SetBorderBrush(&solid_brush(if is_active {
-        BORDER_ACCENT
-    } else {
-        SURFACE_TRANSPARENT
-    })?)?;
     btn.SetBorderThickness(mux::Thickness {
-        Left: 1.0,
-        Top: 1.0,
-        Right: 1.0,
-        Bottom: 1.0,
+        Left: 0.0,
+        Top: 0.0,
+        Right: 0.0,
+        Bottom: 0.0,
     })?;
 
     let stack = mxc::StackPanel::new()?;
@@ -732,8 +705,8 @@ fn rail_button(
     if is_active {
         let accent = mxc::Border::new()?;
         accent.SetWidth(3.0)?;
-        accent.SetHeight(28.0)?;
-        accent.SetCornerRadius(corner_radius(2.0))?;
+        accent.SetHeight(20.0)?;
+        accent.SetCornerRadius(corner_radius(1.5))?;
         accent.SetBackground(&solid_brush(STREMIO_PURPLE)?)?;
         accent.SetHorizontalAlignment(mux::HorizontalAlignment::Left)?;
         accent.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
@@ -961,8 +934,13 @@ fn build_continue_card(item: &LibraryItem, store: &Arc<AppStore>) -> Result<mux:
         Bottom: 0.0,
     })?;
     btn.SetBackground(&solid_brush(SURFACE_CARD)?)?;
-    btn.SetBorderBrush(&solid_brush(BORDER_SUBTLE)?)?;
-    btn.SetCornerRadius(corner_radius(10.0))?;
+    btn.SetBorderThickness(mux::Thickness {
+        Left: 0.0,
+        Top: 0.0,
+        Right: 0.0,
+        Bottom: 0.0,
+    })?;
+    btn.SetCornerRadius(corner_radius(8.0))?;
 
     let card = mxc::StackPanel::new()?;
     card.SetWidth(236.0)?;
@@ -981,19 +959,12 @@ fn build_continue_card(item: &LibraryItem, store: &Arc<AppStore>) -> Result<mux:
         }
     }
 
-    // Play pill badge centered in Continue Watching card
+    // Play pill badge centered in Continue Watching card (borderless smooth Fluent disc)
     let play_badge = mxc::Border::new()?;
     play_badge.SetWidth(40.0)?;
     play_badge.SetHeight(40.0)?;
     play_badge.SetCornerRadius(corner_radius(20.0))?;
-    play_badge.SetBackground(&solid_brush(0xCC_12_10_1E)?)?;
-    play_badge.SetBorderBrush(&solid_brush(BORDER_ACCENT)?)?;
-    play_badge.SetBorderThickness(mux::Thickness {
-        Left: 1.0,
-        Top: 1.0,
-        Right: 1.0,
-        Bottom: 1.0,
-    })?;
+    play_badge.SetBackground(&solid_brush(0xCC_14_14_20)?)?;
     play_badge.SetHorizontalAlignment(mux::HorizontalAlignment::Center)?;
     play_badge.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
     play_badge.SetChild(&mxc::SymbolIcon::CreateInstanceWithSymbol(
@@ -2266,7 +2237,8 @@ fn build_detail_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
     Ok(root.cast()?)
 }
 
-/// Native Windows 11 Media Player cinema view with floating Fluent header & transport bar.
+/// Native Windows 11 Media Player cinema view: edge-to-edge video, sleek translucent top bar,
+/// and docked full-width Windows 11 Media Player bottom control deck.
 fn build_player_page(
     state: &AppState,
     store: &Arc<AppStore>,
@@ -2286,7 +2258,7 @@ fn build_player_page(
         .map(|s| single_line(&s.display_title()))
         .unwrap_or_else(|| "Now Playing".to_string());
 
-    // 1. Edge-to-edge hardware-accelerated video surface filling 100% of the player canvas
+    // 1. Edge-to-edge hardware-accelerated video surface filling 100% of the cinema canvas
     let playback_panel = mxc::SwapChainPanel::new()?;
     playback_panel.SetHorizontalAlignment(mux::HorizontalAlignment::Stretch)?;
     playback_panel.SetVerticalAlignment(mux::VerticalAlignment::Stretch)?;
@@ -2338,38 +2310,24 @@ fn build_player_page(
         let _ = crate::dx12::attach(&playback_panel);
     }
 
-    // 2. Floating Windows 11 top title pill (Back button + Title + Source subtitle)
-    let top_pill = mxc::Border::new()?;
-    top_pill.SetBackground(&solid_brush(SURFACE_PLAYER_PILL)?)?;
-    top_pill.SetBorderBrush(&solid_brush(BORDER_SUBTLE)?)?;
-    top_pill.SetBorderThickness(mux::Thickness {
-        Left: 1.0,
-        Top: 1.0,
-        Right: 1.0,
-        Bottom: 1.0,
-    })?;
-    top_pill.SetCornerRadius(corner_radius(12.0))?;
-    top_pill.SetPadding(mux::Thickness {
-        Left: 10.0,
-        Top: 8.0,
-        Right: 18.0,
-        Bottom: 8.0,
-    })?;
-    top_pill.SetMargin(mux::Thickness {
-        Left: 20.0,
-        Top: 16.0,
+    // 2. Full-width sleek translucent top header (matches Windows 11 Media Player video header)
+    let top_bar = mxc::Border::new()?;
+    top_bar.SetBackground(&solid_brush(SURFACE_PLAYER_TOP)?)?;
+    top_bar.SetPadding(mux::Thickness {
+        Left: 18.0,
+        Top: 10.0,
         Right: 20.0,
-        Bottom: 0.0,
+        Bottom: 10.0,
     })?;
-    top_pill.SetHorizontalAlignment(mux::HorizontalAlignment::Left)?;
-    top_pill.SetVerticalAlignment(mux::VerticalAlignment::Top)?;
+    top_bar.SetHorizontalAlignment(mux::HorizontalAlignment::Stretch)?;
+    top_bar.SetVerticalAlignment(mux::VerticalAlignment::Top)?;
 
     let top_row = mxc::StackPanel::new()?;
     top_row.SetOrientation(mxc::Orientation::Horizontal)?;
     top_row.SetSpacing(12.0)?;
     top_row.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
 
-    let close_btn = player_circle_button(mxc::Symbol::Back, 36.0)?;
+    let close_btn = fluent_icon_button(mxc::Symbol::Back, 38.0)?;
     let store_close = Arc::clone(store);
     let close_handler = mux::RoutedEventHandler::new(move |_s, _a| {
         PLAYER_UI.with(|slot| *slot.borrow_mut() = None);
@@ -2380,53 +2338,38 @@ fn build_player_page(
     close_btn.Click(&close_handler)?;
     top_row.Children()?.Append(&close_btn)?;
 
-    let title_stack = mxc::StackPanel::new()?;
-    title_stack.SetSpacing(1.0)?;
-    title_stack.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
-    let title_tb = styled_text(title_str, 15.0, TEXT_PRIMARY, Some(FONT_SEMIBOLD))?;
-    title_tb.SetMaxLines(1)?;
-    title_tb.SetTextTrimming(mux::TextTrimming::CharacterEllipsis)?;
-    title_stack.Children()?.Append(&title_tb)?;
-    let sub_tb = styled_text(&stream_label, 12.0, TEXT_MUTED, None)?;
-    sub_tb.SetMaxLines(1)?;
-    sub_tb.SetTextTrimming(mux::TextTrimming::CharacterEllipsis)?;
-    title_stack.Children()?.Append(&sub_tb)?;
-    top_row.Children()?.Append(&title_stack)?;
+    let top_title = styled_text(title_str, 17.0, TEXT_PRIMARY, Some(FONT_SEMIBOLD))?;
+    top_title.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+    top_title.SetMaxLines(1)?;
+    top_title.SetTextTrimming(mux::TextTrimming::CharacterEllipsis)?;
+    top_row.Children()?.Append(&top_title)?;
 
-    top_pill.SetChild(&top_row)?;
-    root.Children()?.Append(&top_pill)?;
+    top_bar.SetChild(&top_row)?;
+    root.Children()?.Append(&top_bar)?;
 
-    // 3. Floating Windows 11 Media Player bottom transport bar (Timeline Slider + 3-Zone Controls)
-    let transport_card = mxc::Border::new()?;
-    transport_card.SetBackground(&solid_brush(SURFACE_PLAYER_BAR)?)?;
-    transport_card.SetBorderBrush(&solid_brush(BORDER_SUBTLE)?)?;
-    transport_card.SetBorderThickness(mux::Thickness {
-        Left: 1.0,
+    // 3. Full-width docked Windows 11 Media Player bottom control deck
+    let deck = mxc::Border::new()?;
+    deck.SetBackground(&solid_brush(SURFACE_PLAYER_DECK)?)?;
+    deck.SetBorderBrush(&solid_brush(BORDER_SUBTLE)?)?;
+    deck.SetBorderThickness(mux::Thickness {
+        Left: 0.0,
         Top: 1.0,
-        Right: 1.0,
-        Bottom: 1.0,
+        Right: 0.0,
+        Bottom: 0.0,
     })?;
-    transport_card.SetCornerRadius(corner_radius(14.0))?;
-    transport_card.SetPadding(mux::Thickness {
-        Left: 20.0,
-        Top: 10.0,
-        Right: 20.0,
-        Bottom: 12.0,
-    })?;
-    transport_card.SetMargin(mux::Thickness {
+    deck.SetPadding(mux::Thickness {
         Left: 24.0,
-        Top: 0.0,
+        Top: 8.0,
         Right: 24.0,
-        Bottom: 20.0,
+        Bottom: 14.0,
     })?;
-    transport_card.SetWidth(760.0)?;
-    transport_card.SetHorizontalAlignment(mux::HorizontalAlignment::Center)?;
-    transport_card.SetVerticalAlignment(mux::VerticalAlignment::Bottom)?;
+    deck.SetHorizontalAlignment(mux::HorizontalAlignment::Stretch)?;
+    deck.SetVerticalAlignment(mux::VerticalAlignment::Bottom)?;
 
-    let transport_stack = mxc::StackPanel::new()?;
-    transport_stack.SetSpacing(8.0)?;
+    let deck_stack = mxc::StackPanel::new()?;
+    deck_stack.SetSpacing(6.0)?;
 
-    // Row 1: Elapsed | Seek Slider | Duration
+    // Row 1: Full-width Windows 11 timeline seek slider with elapsed & duration
     let timeline_grid = mxc::Grid::new()?;
     let tcols = timeline_grid.ColumnDefinitions()?;
     for (val, unit) in [
@@ -2454,9 +2397,9 @@ fn build_player_page(
     set_slider_value(&seek_slider, 0.0)?;
     seek_slider.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
     seek_slider.SetMargin(mux::Thickness {
-        Left: 6.0,
+        Left: 8.0,
         Top: 0.0,
-        Right: 6.0,
+        Right: 8.0,
         Bottom: 0.0,
     })?;
     let seek_handler = RangeBaseValueChangedEventHandler::new(move |_sender, args| {
@@ -2479,10 +2422,10 @@ fn build_player_page(
     duration_tb.SetHorizontalAlignment(mux::HorizontalAlignment::Right)?;
     mxc::Grid::SetColumn(&duration_tb, 2)?;
     timeline_grid.Children()?.Append(&duration_tb)?;
+    deck_stack.Children()?.Append(&timeline_grid)?;
 
-    transport_stack.Children()?.Append(&timeline_grid)?;
-
-    // Row 2: Windows 11 3-Zone Controls (Left: Volume | Center: -10s, Play/Pause, +30s | Right: External, Fullscreen)
+    // Row 2: Windows 11 Media Player 3-Zone Bar
+    // Left: Now Playing artwork + title | Center: -10s, circular Play/Pause, +30s | Right: Volume + External + Fullscreen
     let controls_grid = mxc::Grid::new()?;
     let ccols = controls_grid.ColumnDefinitions()?;
     for (val, unit) in [
@@ -2498,59 +2441,53 @@ fn build_player_page(
         ccols.Append(&cd)?;
     }
 
-    // Left Zone: Mute button + Volume slider
-    let vol_row = mxc::StackPanel::new()?;
-    vol_row.SetOrientation(mxc::Orientation::Horizontal)?;
-    vol_row.SetSpacing(8.0)?;
-    vol_row.SetHorizontalAlignment(mux::HorizontalAlignment::Left)?;
-    vol_row.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
-    mxc::Grid::SetColumn(&vol_row, 0)?;
+    // Left Zone: Now Playing poster thumbnail + title & source (Windows 11 Media Player signature)
+    let now_playing = mxc::StackPanel::new()?;
+    now_playing.SetOrientation(mxc::Orientation::Horizontal)?;
+    now_playing.SetSpacing(12.0)?;
+    now_playing.SetHorizontalAlignment(mux::HorizontalAlignment::Left)?;
+    now_playing.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+    mxc::Grid::SetColumn(&now_playing, 0)?;
 
-    let mute_btn = player_circle_button(mxc::Symbol::Volume, 34.0)?;
-    let mute_handler = mux::RoutedEventHandler::new(move |sender, _a| {
-        let muted = player::toggle_mute();
-        if let Some(btn) = sender.as_ref().and_then(|s| s.cast::<mxc::Button>().ok()) {
-            let sym = if muted {
-                mxc::Symbol::Mute
-            } else {
-                mxc::Symbol::Volume
-            };
-            if let Ok(icon) = mxc::SymbolIcon::CreateInstanceWithSymbol(sym) {
-                let _ = btn.SetContent(&icon);
-            }
+    let thumb_border = mxc::Border::new()?;
+    thumb_border.SetWidth(40.0)?;
+    thumb_border.SetHeight(40.0)?;
+    thumb_border.SetCornerRadius(corner_radius(6.0))?;
+    thumb_border.SetBackground(&solid_brush(SURFACE_POSTER_FALLBACK)?)?;
+    if let Some(p_url) = poster {
+        if let Some(bitmap) = cached_bitmap(p_url, 96) {
+            let p_img = mxc::Image::new()?;
+            p_img.SetStretch(mxm::Stretch::UniformToFill)?;
+            p_img.SetSource(&bitmap)?;
+            thumb_border.SetChild(&p_img)?;
         }
-        Ok(())
-    });
-    mute_btn.Click(&mute_handler)?;
-    vol_row.Children()?.Append(&mute_btn)?;
+    }
+    now_playing.Children()?.Append(&thumb_border)?;
 
-    let vol_slider = mxc::Slider::new()?;
-    vol_slider.SetMinimum(0.0)?;
-    vol_slider.SetMaximum(100.0)?;
-    set_slider_value(&vol_slider, 100.0)?;
-    vol_slider.SetWidth(96.0)?;
-    vol_slider.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
-    let vol_handler = RangeBaseValueChangedEventHandler::new(move |_s, args| {
-        if let Some(args) = args {
-            if let Ok(val) = args.NewValue() {
-                player::set_volume(val / 100.0);
-            }
-        }
-        Ok(())
-    });
-    let _ = vol_slider.ValueChanged(&vol_handler);
-    vol_row.Children()?.Append(&vol_slider)?;
-    controls_grid.Children()?.Append(&vol_row)?;
+    let meta_stack = mxc::StackPanel::new()?;
+    meta_stack.SetSpacing(1.0)?;
+    meta_stack.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+    meta_stack.SetMaxWidth(280.0)?;
+    let np_title = styled_text(title_str, 13.0, TEXT_PRIMARY, Some(FONT_SEMIBOLD))?;
+    np_title.SetMaxLines(1)?;
+    np_title.SetTextTrimming(mux::TextTrimming::CharacterEllipsis)?;
+    meta_stack.Children()?.Append(&np_title)?;
+    let np_sub = styled_text(&stream_label, 11.0, TEXT_MUTED, None)?;
+    np_sub.SetMaxLines(1)?;
+    np_sub.SetTextTrimming(mux::TextTrimming::CharacterEllipsis)?;
+    meta_stack.Children()?.Append(&np_sub)?;
+    now_playing.Children()?.Append(&meta_stack)?;
+    controls_grid.Children()?.Append(&now_playing)?;
 
-    // Center Zone: Skip Back 10s, Large Circular Play/Pause, Skip Forward 30s
+    // Center Zone: Borderless -10s, Smooth Borderless Circular Play/Pause, Borderless +30s
     let center_row = mxc::StackPanel::new()?;
     center_row.SetOrientation(mxc::Orientation::Horizontal)?;
-    center_row.SetSpacing(14.0)?;
+    center_row.SetSpacing(12.0)?;
     center_row.SetHorizontalAlignment(mux::HorizontalAlignment::Center)?;
     center_row.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
     mxc::Grid::SetColumn(&center_row, 1)?;
 
-    let back10 = player_circle_button(mxc::Symbol::Previous, 36.0)?;
+    let back10 = fluent_icon_button(mxc::Symbol::Previous, 38.0)?;
     let back10_handler = mux::RoutedEventHandler::new(move |_s, _a| {
         player::seek_relative(-10);
         Ok(())
@@ -2559,18 +2496,23 @@ fn build_player_page(
     center_row.Children()?.Append(&back10)?;
 
     let play_pause_btn = mxc::Button::new()?;
-    play_pause_btn.SetWidth(44.0)?;
-    play_pause_btn.SetHeight(44.0)?;
+    play_pause_btn.SetWidth(42.0)?;
+    play_pause_btn.SetHeight(42.0)?;
     play_pause_btn.SetPadding(mux::Thickness {
         Left: 0.0,
         Top: 0.0,
         Right: 0.0,
         Bottom: 0.0,
     })?;
-    play_pause_btn.SetCornerRadius(corner_radius(22.0))?;
+    play_pause_btn.SetCornerRadius(corner_radius(21.0))?;
     play_pause_btn.SetBackground(&solid_brush(STREMIO_PURPLE)?)?;
     play_pause_btn.SetForeground(&solid_brush(TEXT_PRIMARY)?)?;
-    play_pause_btn.SetBorderBrush(&solid_brush(BORDER_ACCENT)?)?;
+    play_pause_btn.SetBorderThickness(mux::Thickness {
+        Left: 0.0,
+        Top: 0.0,
+        Right: 0.0,
+        Bottom: 0.0,
+    })?;
     play_pause_btn.SetContent(&mxc::SymbolIcon::CreateInstanceWithSymbol(
         mxc::Symbol::Pause,
     )?)?;
@@ -2591,7 +2533,7 @@ fn build_player_page(
     play_pause_btn.Click(&play_handler)?;
     center_row.Children()?.Append(&play_pause_btn)?;
 
-    let fwd30 = player_circle_button(mxc::Symbol::Next, 36.0)?;
+    let fwd30 = fluent_icon_button(mxc::Symbol::Next, 38.0)?;
     let fwd30_handler = mux::RoutedEventHandler::new(move |_s, _a| {
         player::seek_relative(30);
         Ok(())
@@ -2600,16 +2542,57 @@ fn build_player_page(
     center_row.Children()?.Append(&fwd30)?;
     controls_grid.Children()?.Append(&center_row)?;
 
-    // Right Zone: Open External + Fullscreen
+    // Right Zone: Borderless Mute + Volume Slider + External + Fullscreen
     let right_row = mxc::StackPanel::new()?;
     right_row.SetOrientation(mxc::Orientation::Horizontal)?;
-    right_row.SetSpacing(8.0)?;
+    right_row.SetSpacing(6.0)?;
     right_row.SetHorizontalAlignment(mux::HorizontalAlignment::Right)?;
     right_row.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
     mxc::Grid::SetColumn(&right_row, 2)?;
 
+    let mute_btn = fluent_icon_button(mxc::Symbol::Volume, 36.0)?;
+    let mute_handler = mux::RoutedEventHandler::new(move |sender, _a| {
+        let muted = player::toggle_mute();
+        if let Some(btn) = sender.as_ref().and_then(|s| s.cast::<mxc::Button>().ok()) {
+            let sym = if muted {
+                mxc::Symbol::Mute
+            } else {
+                mxc::Symbol::Volume
+            };
+            if let Ok(icon) = mxc::SymbolIcon::CreateInstanceWithSymbol(sym) {
+                let _ = btn.SetContent(&icon);
+            }
+        }
+        Ok(())
+    });
+    mute_btn.Click(&mute_handler)?;
+    right_row.Children()?.Append(&mute_btn)?;
+
+    let vol_slider = mxc::Slider::new()?;
+    vol_slider.SetMinimum(0.0)?;
+    vol_slider.SetMaximum(100.0)?;
+    set_slider_value(&vol_slider, 100.0)?;
+    vol_slider.SetWidth(104.0)?;
+    vol_slider.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+    vol_slider.SetMargin(mux::Thickness {
+        Left: 0.0,
+        Top: 0.0,
+        Right: 8.0,
+        Bottom: 0.0,
+    })?;
+    let vol_handler = RangeBaseValueChangedEventHandler::new(move |_s, args| {
+        if let Some(args) = args {
+            if let Ok(val) = args.NewValue() {
+                player::set_volume(val / 100.0);
+            }
+        }
+        Ok(())
+    });
+    let _ = vol_slider.ValueChanged(&vol_handler);
+    right_row.Children()?.Append(&vol_slider)?;
+
     if let Some(uri) = launch_uri {
-        let ext_btn = player_circle_button(mxc::Symbol::OpenWith, 34.0)?;
+        let ext_btn = fluent_icon_button(mxc::Symbol::OpenWith, 36.0)?;
         let ext_handler = mux::RoutedEventHandler::new(move |_s, _a| {
             let _ = open_uri(&uri);
             Ok(())
@@ -2618,7 +2601,7 @@ fn build_player_page(
         right_row.Children()?.Append(&ext_btn)?;
     }
 
-    let fs_btn = player_circle_button(mxc::Symbol::FullScreen, 34.0)?;
+    let fs_btn = fluent_icon_button(mxc::Symbol::FullScreen, 36.0)?;
     let fs_handler = mux::RoutedEventHandler::new(move |_s, _a| {
         UI.with(|ui| {
             if let Some(handles) = ui.borrow().as_ref() {
@@ -2633,11 +2616,11 @@ fn build_player_page(
     right_row.Children()?.Append(&fs_btn)?;
     controls_grid.Children()?.Append(&right_row)?;
 
-    transport_stack.Children()?.Append(&controls_grid)?;
-    transport_card.SetChild(&transport_stack)?;
-    root.Children()?.Append(&transport_card)?;
+    deck_stack.Children()?.Append(&controls_grid)?;
+    deck.SetChild(&deck_stack)?;
+    root.Children()?.Append(&deck)?;
 
-    // Start live 500ms playback progress poller (stops automatically when leaving View::Player).
+    // Start low-overhead progress poller (updates XAML only when displayed second changes).
     let poller_alive = Arc::new(AtomicBool::new(true));
     let alive_flag = Arc::clone(&poller_alive);
     PLAYER_UI.with(|slot| {
@@ -2647,6 +2630,8 @@ fn build_player_page(
             duration_tb,
             play_pause_btn,
             last_playing: Some(true),
+            last_elapsed_sec: u64::MAX,
+            last_duration_sec: 0,
             poller_alive,
         });
     });
@@ -2676,13 +2661,22 @@ fn tick_player_ui() {
         let Some(ui) = guard.as_mut() else {
             return;
         };
+        let pos_sec = pos.max(0.0).floor() as u64;
+        let dur_sec = dur.max(0.0).floor() as u64;
+
         SYNCING_SEEK.store(true, Ordering::SeqCst);
-        if dur > 1.0 {
+        if dur_sec > 0 && dur_sec != ui.last_duration_sec {
+            ui.last_duration_sec = dur_sec;
             let _ = ui.seek_slider.SetMaximum(dur);
-            let _ = set_slider_value(&ui.seek_slider, pos.min(dur));
             let _ = ui.duration_tb.SetText(&h(&format_duration(dur)));
         }
-        let _ = ui.elapsed_tb.SetText(&h(&format_duration(pos)));
+        if pos_sec != ui.last_elapsed_sec {
+            ui.last_elapsed_sec = pos_sec;
+            if dur > 1.0 {
+                let _ = set_slider_value(&ui.seek_slider, pos.min(dur));
+            }
+            let _ = ui.elapsed_tb.SetText(&h(&format_duration(pos)));
+        }
         SYNCING_SEEK.store(false, Ordering::SeqCst);
 
         if ui.last_playing != Some(is_playing) {
@@ -2717,7 +2711,29 @@ fn format_duration(seconds: f64) -> String {
     }
 }
 
-fn player_circle_button(symbol: mxc::Symbol, size: f64) -> Result<mxc::Button> {
+fn load_local_logo_image(size: f64) -> Option<mxc::Image> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    for candidate in ["Assets\\AppIcon.png", "Assets\\Square150x150Logo.png"] {
+        let path = dir.join(candidate);
+        if path.is_file() {
+            let url = format!("file:///{}", path.to_string_lossy().replace('\\', "/"));
+            let uri = windows::Foundation::Uri::CreateUri(&h(&url)).ok()?;
+            let bitmap = mxm::Imaging::BitmapImage::CreateInstanceWithUriSource(&uri).ok()?;
+            let _ = bitmap.SetDecodePixelType(mxm::Imaging::DecodePixelType::Logical);
+            let _ = bitmap.SetDecodePixelWidth((size * 2.0) as i32);
+            let img = mxc::Image::new().ok()?;
+            let _ = img.SetWidth(size);
+            let _ = img.SetHeight(size);
+            let _ = img.SetStretch(mxm::Stretch::Uniform);
+            let _ = img.SetSource(&bitmap);
+            return Some(img);
+        }
+    }
+    None
+}
+
+fn fluent_icon_button(symbol: mxc::Symbol, size: f64) -> Result<mxc::Button> {
     let btn = mxc::Button::new()?;
     btn.SetWidth(size)?;
     btn.SetHeight(size)?;
@@ -2727,8 +2743,8 @@ fn player_circle_button(symbol: mxc::Symbol, size: f64) -> Result<mxc::Button> {
         Right: 0.0,
         Bottom: 0.0,
     })?;
-    btn.SetCornerRadius(corner_radius(size * 0.5))?;
-    btn.SetBackground(&solid_brush(SURFACE_PLAYER_BTN)?)?;
+    btn.SetCornerRadius(corner_radius(6.0))?;
+    btn.SetBackground(&solid_brush(SURFACE_TRANSPARENT)?)?;
     btn.SetBorderThickness(mux::Thickness {
         Left: 0.0,
         Top: 0.0,
@@ -3043,18 +3059,18 @@ fn build_poster_card(
     btn.SetBackground(&solid_brush(if selected {
         SURFACE_CARD_ACTIVE
     } else {
-        SURFACE_CARD
+        SURFACE_TRANSPARENT
     })?)?;
     btn.SetBorderBrush(&solid_brush(if selected {
         BORDER_ACCENT
     } else {
-        BORDER_SUBTLE
+        SURFACE_TRANSPARENT
     })?)?;
     btn.SetBorderThickness(mux::Thickness {
-        Left: 1.0,
-        Top: 1.0,
-        Right: 1.0,
-        Bottom: 1.0,
+        Left: if selected { 1.0 } else { 0.0 },
+        Top: if selected { 1.0 } else { 0.0 },
+        Right: if selected { 1.0 } else { 0.0 },
+        Bottom: if selected { 1.0 } else { 0.0 },
     })?;
     btn.SetCornerRadius(corner_radius(10.0))?;
 
@@ -3190,7 +3206,7 @@ fn surface_card() -> Result<mxc::Border> {
 fn accent_button(label: &str) -> Result<mxc::Button> {
     let btn = mxc::Button::new()?;
     btn.SetContent(&text_content(label)?)?;
-    btn.SetCornerRadius(corner_radius(18.0))?;
+    btn.SetCornerRadius(corner_radius(6.0))?;
     btn.SetPadding(mux::Thickness {
         Left: 18.0,
         Top: 8.0,
@@ -3199,31 +3215,19 @@ fn accent_button(label: &str) -> Result<mxc::Button> {
     })?;
     btn.SetBackground(&solid_brush(STREMIO_PURPLE)?)?;
     btn.SetForeground(&solid_brush(TEXT_PRIMARY)?)?;
-    btn.SetBorderBrush(&solid_brush(BORDER_ACCENT)?)?;
-    Ok(btn)
-}
-
-fn icon_circle_button(symbol: mxc::Symbol) -> Result<mxc::Button> {
-    let btn = mxc::Button::new()?;
-    btn.SetWidth(34.0)?;
-    btn.SetHeight(34.0)?;
-    btn.SetPadding(mux::Thickness {
+    btn.SetBorderThickness(mux::Thickness {
         Left: 0.0,
         Top: 0.0,
         Right: 0.0,
         Bottom: 0.0,
     })?;
-    btn.SetCornerRadius(corner_radius(17.0))?;
-    btn.SetBackground(&solid_brush(SURFACE_CARD)?)?;
-    btn.SetBorderBrush(&solid_brush(BORDER_SUBTLE)?)?;
-    btn.SetContent(&mxc::SymbolIcon::CreateInstanceWithSymbol(symbol)?)?;
     Ok(btn)
 }
 
 fn filter_chip(label: &str, active: bool) -> Result<mxc::Button> {
     let btn = mxc::Button::new()?;
     btn.SetContent(&text_content(label)?)?;
-    btn.SetCornerRadius(corner_radius(16.0))?;
+    btn.SetCornerRadius(corner_radius(6.0))?;
     btn.SetPadding(mux::Thickness {
         Left: 14.0,
         Top: 6.0,
@@ -3235,11 +3239,12 @@ fn filter_chip(label: &str, active: bool) -> Result<mxc::Button> {
     } else {
         SURFACE_CARD
     })?)?;
-    btn.SetBorderBrush(&solid_brush(if active {
-        BORDER_ACCENT
-    } else {
-        BORDER_SUBTLE
-    })?)?;
+    btn.SetBorderThickness(mux::Thickness {
+        Left: 0.0,
+        Top: 0.0,
+        Right: 0.0,
+        Bottom: 0.0,
+    })?;
     Ok(btn)
 }
 

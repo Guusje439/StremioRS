@@ -11,7 +11,7 @@ use windows_app::Microsoft::UI::Xaml::Media::ISwapChainPanelNative;
 
 pub const WIDTH: u32 = 1920;
 pub const HEIGHT: u32 = 1080;
-pub const BUFFER_COUNT: u32 = 2;
+pub const BUFFER_COUNT: u32 = 3;
 
 thread_local! {
     static FALLBACK_SURFACE: RefCell<Option<Dx12SwapChain>> = RefCell::new(None);
@@ -71,7 +71,7 @@ impl Dx12SwapChain {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: BUFFER_COUNT,
                 Scaling: DXGI_SCALING_STRETCH,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 AlphaMode: DXGI_ALPHA_MODE_IGNORE,
                 ..Default::default()
             };
@@ -145,7 +145,7 @@ impl Dx12SwapChain {
             )]);
             self.command_list
                 .OMSetRenderTargets(1, &view, BOOL(0), std::ptr::null());
-            let color = [0.02f32, 0.03, 0.06, 1.0];
+            let color = [0.0f32, 0.0, 0.0, 1.0];
             self.command_list
                 .ClearRenderTargetView(view, color.as_ptr(), &[]);
             self.command_list.ResourceBarrier(&[transition(
@@ -156,7 +156,7 @@ impl Dx12SwapChain {
             self.command_list.Close()?;
             self.queue
                 .ExecuteCommandLists(&[Some(self.command_list.cast::<ID3D12CommandList>()?)]);
-            self.swap_chain.Present(1, 0)?;
+            self.swap_chain.Present(0, 0)?;
             Ok(())
         }
     }

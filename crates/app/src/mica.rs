@@ -221,10 +221,14 @@ pub fn configure_app_window(
         });
     }
 
-    // Attach packaged MSIX logo icon when running from a packaged directory.
+    // Attach packaged StremioRS logo icon when available beside the executable.
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            for candidate in ["Assets\\Square44x44Logo.png", "Assets\\StoreLogo.png"] {
+            for candidate in [
+                "Assets\\AppIcon.ico",
+                "Assets\\Square44x44Logo.png",
+                "Assets\\StoreLogo.png",
+            ] {
                 let icon_path = dir.join(candidate);
                 if icon_path.is_file() {
                     if let Some(path_str) = icon_path.to_str() {

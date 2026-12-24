@@ -15,6 +15,9 @@ use windows::Win32::Storage::Packaging::Appx::{
 };
 use windows::Win32::System::LibraryLoader::{FreeLibrary, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_SINGLETHREADED};
+use windows::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 use windows_app::Microsoft::UI::Xaml::{Application, ApplicationInitializationCallback};
 
@@ -39,6 +42,11 @@ fn set_app_user_model_id() {
 }
 
 fn main() {
+    // Enable Per-Monitor V2 DPI awareness before any Win32/WinUI window creation
+    // so text, icons, and rounded Fluent surfaces render at native display sharpness.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
     init_tracing();
     set_app_user_model_id();
     if let Err(e) = run() {
