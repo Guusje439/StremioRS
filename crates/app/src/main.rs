@@ -2,7 +2,6 @@
 
 mod dx12;
 mod mica;
-mod mpv;
 mod player;
 mod ui;
 
@@ -158,6 +157,8 @@ fn runtime_handle() -> Result<tokio::runtime::Handle> {
 
 fn run() -> Result<()> {
     let runtime = runtime_handle()?;
+    player::set_runtime(runtime.clone());
+    player::probe_system_codecs();
     let store = AppStore::new(runtime)?;
     store.dispatch(AppAction::Bootstrap);
 

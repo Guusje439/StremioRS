@@ -20,6 +20,7 @@ windows = { version = "0.37", features = [
     "System",
     "Media",
     "Media_Core",
+    "Media_MediaProperties",
     "Media_Playback",
     "Storage_Streams",
     "Graphics",

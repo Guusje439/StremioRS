@@ -64,6 +64,13 @@ const STREMIO_PURPLE_SOFT: u32 = 0x34_8B_6B_FF;
 const TEXT_PRIMARY: u32 = 0xFF_F5_F5_F8;
 const TEXT_SECONDARY: u32 = 0xFF_B4_B4_C2;
 const TEXT_MUTED: u32 = 0xFF_84_84_96;
+const WARNING_SURFACE: u32 = 0xEA_2C_1E_0A;
+const WARNING_BORDER: u32 = 0xA8_FF_B9_00;
+const WARNING_ACCENT: u32 = 0xFF_FF_B9_00;
+const WARNING_TEXT_DARK: u32 = 0xFF_14_12_0E;
+const STATUS_OK_BG: u32 = 0x38_22_B3_65;
+const STATUS_WARN_BG: u32 = 0x48_FF_9D_00;
+const SUBTITLE_PILL_BG: u32 = 0xCC_0A_0A_10;
 
 #[implement(IApplicationOverrides, IXamlMetadataProvider)]
 pub struct App {
@@ -96,10 +103,18 @@ struct PlayerUiHandles {
     elapsed_tb: mxc::TextBlock,
     duration_tb: mxc::TextBlock,
     play_pause_btn: mxc::Button,
+    subtitle_pill: mxc::Border,
+    subtitle_tb: mxc::TextBlock,
+    codec_warning_banner: mxc::Border,
+    codec_warning_title: mxc::TextBlock,
+    codec_warning_body: mxc::TextBlock,
     last_playing: Option<bool>,
     last_elapsed_sec: u64,
     last_duration_sec: u64,
     last_synced_sec: u64,
+    last_subtitle_text: Option<String>,
+    last_warning: player::StreamCodecWarning,
+    warning_dismissed: bool,
     active_meta: Option<MetaDetail>,
     active_video_id: Option<String>,
     store: Arc<AppStore>,
@@ -113,6 +128,7 @@ impl Drop for PlayerUiHandles {
 }
 
 static SYNCING_SEEK: AtomicBool = AtomicBool::new(false);
+static BOARD_CODEC_BANNER_DISMISSED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static UI: RefCell<Option<UiHandles>> = RefCell::new(None);
@@ -833,8 +849,7 @@ fn render_state(state: AppState) -> Result<()> {
             View::Detail => build_detail_page(&state, &handles.store)?,
             View::Player => {
                 let dq = handles.dispatcher_queue.clone();
-                let parent_hwnd = crate::mica::window_hwnd(&handles.window);
-                build_player_page(&state, &handles.store, dq, parent_hwnd)?
+                build_player_page(&state, &handles.store, dq)?
             }
             View::Settings => {
                 build_settings_page(&state, &handles.store, backdrop_label, backdrop_style)?
@@ -879,6 +894,14 @@ fn build_board_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIEl
         Right: 28.0,
         Bottom: 28.0,
     })?;
+
+    // Prominent Windows 11 codec setup banner whenever HEVC or Dolby Audio extensions are missing.
+    let codecs = player::codec_support();
+    if codecs.missing_required_codecs() && !BOARD_CODEC_BANNER_DISMISSED.load(Ordering::Relaxed) {
+        stack
+            .Children()?
+            .Append(&build_board_codec_warning_banner(&codecs, store)?)?;
+    }
 
     // Top Continue Watching landscape row (signature default Stremio Board section)
     let active_library = state.active_library_items();
@@ -2371,13 +2394,12 @@ fn build_detail_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
     Ok(root.cast()?)
 }
 
-/// Native Windows 11 Media Player cinema view: non-overlapping 3-row layout
-/// (54px header | 1* video stage | 112px docked Windows 11 Media Player bottom control deck).
+/// Native Windows 11 Media Player cinema view: pure hardware-accelerated video stage with
+/// WinUI 3 subtitle overlay, live missing-codec MS Store warning banner, and docked control deck.
 fn build_player_page(
     state: &AppState,
     store: &Arc<AppStore>,
     dispatcher_queue: DispatcherQueue,
-    parent_hwnd: Option<windows::Win32::Foundation::HWND>,
 ) -> Result<mux::UIElement> {
     let root = mxc::Grid::new()?;
     root.SetBackground(&solid_brush(0xFF_00_00_00)?)?;
@@ -2405,8 +2427,13 @@ fn build_player_page(
         .as_ref()
         .map(|s| single_line(&s.display_title()))
         .unwrap_or_else(|| "Now Playing".to_string());
+    let stream_hint = state
+        .active_stream
+        .as_ref()
+        .map(|s| format!("{} {}", s.display_title(), s.display_subtitle()))
+        .unwrap_or_default();
 
-    // 1. Row 1: Pure #000000 video stage (hosts libmpv child HWND or DX12 SwapChainPanel)
+    // 1. Row 1: Pure #000000 cinema stage with SwapChainPanel, WinUI 3 subtitle pill, and codec banner
     let video_stage = mxc::Grid::new()?;
     video_stage.SetBackground(&solid_brush(0xFF_00_00_00)?)?;
     mxc::Grid::SetRow(&video_stage, 1)?;
@@ -2420,7 +2447,6 @@ fn build_player_page(
     let _ = playback_panel.SetWidth(fit_w);
     let _ = playback_panel.SetHeight(fit_h);
     video_stage.Children()?.Append(&playback_panel)?;
-    root.Children()?.Append(&video_stage)?;
 
     let double_tap_handler = DoubleTappedEventHandler::new(move |_sender, _args| {
         UI.with(|ui| {
@@ -2452,16 +2478,15 @@ fn build_player_page(
     if let Some(ref play_url) = embedded_url {
         if let Err(err) = player::attach_and_play(
             &playback_panel,
-            parent_hwnd,
             play_url,
             title_str,
+            &stream_hint,
             poster,
             resume_seconds,
         ) {
             tracing::warn!("Media player fallback to cleared surface: {err}");
             let _ = crate::dx12::attach(&playback_panel);
         } else {
-            // Keep both libmpv child HWND and DX12 SwapChainPanel synced to Row 1 bounds on resize.
             let stage_size_handler = mux::SizeChangedEventHandler::new(move |_sender, args| {
                 if let Some(args) = args {
                     if let Ok(sz) = args.NewSize() {
@@ -2503,6 +2528,42 @@ fn build_player_page(
     } else {
         let _ = crate::dx12::attach(&playback_panel);
     }
+
+    // Native WinUI 3 subtitle overlay rendered crisply above the hardware-accelerated video surface.
+    let subtitle_pill = mxc::Border::new()?;
+    subtitle_pill.SetBackground(&solid_brush(SUBTITLE_PILL_BG)?)?;
+    subtitle_pill.SetCornerRadius(corner_radius(8.0))?;
+    subtitle_pill.SetPadding(mux::Thickness {
+        Left: 18.0,
+        Top: 8.0,
+        Right: 18.0,
+        Bottom: 8.0,
+    })?;
+    subtitle_pill.SetMargin(mux::Thickness {
+        Left: 48.0,
+        Top: 0.0,
+        Right: 48.0,
+        Bottom: 22.0,
+    })?;
+    subtitle_pill.SetHorizontalAlignment(mux::HorizontalAlignment::Center)?;
+    subtitle_pill.SetVerticalAlignment(mux::VerticalAlignment::Bottom)?;
+    subtitle_pill.SetMaxWidth(960.0)?;
+    let _ = subtitle_pill.SetIsHitTestVisible(false);
+    subtitle_pill.SetVisibility(mux::Visibility::Collapsed)?;
+
+    let subtitle_tb = styled_text("", 22.0, TEXT_PRIMARY, Some(FONT_SEMIBOLD))?;
+    subtitle_tb.SetTextWrapping(mux::TextWrapping::WrapWholeWords)?;
+    subtitle_tb.SetTextAlignment(mux::TextAlignment::Center)?;
+    subtitle_pill.SetChild(&subtitle_tb)?;
+    video_stage.Children()?.Append(&subtitle_pill)?;
+
+    // Prominent live missing-codec warning overlay (HEVC / Dolby Audio / MediaFailed -> MS Store).
+    let initial_warning = player::current_stream_warning();
+    let (codec_warning_banner, codec_warning_title, codec_warning_body) =
+        build_player_codec_warning_banner(&initial_warning, launch_uri.as_deref())?;
+    video_stage.Children()?.Append(&codec_warning_banner)?;
+
+    root.Children()?.Append(&video_stage)?;
 
     // 2. Row 0: Full-width sleek top header (fixed 54px height, matches Windows 11 Media Player)
     let top_bar = mxc::Border::new()?;
@@ -2937,7 +2998,7 @@ fn build_player_page(
         }
     }
 
-    // Start low-overhead progress poller (updates XAML only when displayed second changes).
+    // Start low-overhead progress, subtitle & codec-warning poller.
     let poller_alive = Arc::new(AtomicBool::new(true));
     let alive_flag = Arc::clone(&poller_alive);
     let initial_synced = resume_seconds.unwrap_or(0.0).floor() as u64;
@@ -2948,10 +3009,18 @@ fn build_player_page(
             elapsed_tb,
             duration_tb,
             play_pause_btn,
+            subtitle_pill,
+            subtitle_tb,
+            codec_warning_banner,
+            codec_warning_title,
+            codec_warning_body,
             last_playing: Some(true),
             last_elapsed_sec: u64::MAX,
             last_duration_sec: 0,
             last_synced_sec: initial_synced,
+            last_subtitle_text: None,
+            last_warning: initial_warning,
+            warning_dismissed: false,
             active_meta: state.selected_meta.clone(),
             active_video_id: state.selected_video_id.clone(),
             store: Arc::clone(store),
@@ -2961,7 +3030,7 @@ fn build_player_page(
 
     std::thread::spawn(move || {
         while alive_flag.load(Ordering::Relaxed) {
-            std::thread::sleep(std::time::Duration::from_millis(500));
+            std::thread::sleep(std::time::Duration::from_millis(250));
             if !alive_flag.load(Ordering::Relaxed) {
                 break;
             }
@@ -2976,12 +3045,46 @@ fn build_player_page(
 }
 
 fn tick_player_ui() {
-    let Some((pos, dur, is_playing)) = player::playback_progress() else {
-        return;
-    };
+    let progress = player::playback_progress();
+    let warning = player::current_stream_warning();
+    let subtitle = progress.and_then(|(pos, _, _)| player::current_subtitle_text(pos));
+
     PLAYER_UI.with(|slot| {
         let mut guard = slot.borrow_mut();
         let Some(ui) = guard.as_mut() else {
+            return;
+        };
+
+        if !ui.warning_dismissed && warning != ui.last_warning {
+            ui.last_warning = warning.clone();
+            if warning.is_active() {
+                let (title, body) = codec_warning_copy(&warning);
+                let _ = ui.codec_warning_title.SetText(&h(&title));
+                let _ = ui.codec_warning_body.SetText(&h(&body));
+                let _ = ui
+                    .codec_warning_banner
+                    .SetVisibility(mux::Visibility::Visible);
+            } else {
+                let _ = ui
+                    .codec_warning_banner
+                    .SetVisibility(mux::Visibility::Collapsed);
+            }
+        }
+
+        if subtitle != ui.last_subtitle_text {
+            ui.last_subtitle_text = subtitle.clone();
+            match subtitle {
+                Some(ref text) if !text.trim().is_empty() => {
+                    let _ = ui.subtitle_tb.SetText(&h(text));
+                    let _ = ui.subtitle_pill.SetVisibility(mux::Visibility::Visible);
+                }
+                _ => {
+                    let _ = ui.subtitle_pill.SetVisibility(mux::Visibility::Collapsed);
+                }
+            }
+        }
+
+        let Some((pos, dur, is_playing)) = progress else {
             return;
         };
         let pos_sec = pos.max(0.0).floor() as u64;
@@ -3031,7 +3134,7 @@ fn tick_player_ui() {
 
 fn show_audio_language_flyout(anchor: &mxc::Button) -> Result<()> {
     let flyout = mxc::MenuFlyout::new()?;
-    let _ = flyout.SetPlacement(mxc::Primitives::FlyoutPlacementMode::Top);
+    let _ = flyout.SetPlacement(mxc::Primitives::FlyoutPlacementMode::TopEdgeAlignedRight);
     let items = flyout.Items()?;
 
     let tracks = player::audio_tracks();
@@ -3061,11 +3164,12 @@ fn show_audio_language_flyout(anchor: &mxc::Button) -> Result<()> {
 
 fn show_subtitles_flyout(anchor: &mxc::Button, online_subs: &[Subtitle]) -> Result<()> {
     let flyout = mxc::MenuFlyout::new()?;
-    let _ = flyout.SetPlacement(mxc::Primitives::FlyoutPlacementMode::Top);
+    let _ = flyout.SetPlacement(mxc::Primitives::FlyoutPlacementMode::TopEdgeAlignedRight);
     let items = flyout.Items()?;
 
     let tracks = player::subtitle_tracks();
-    let any_active = tracks.iter().any(|t| t.selected);
+    let active_external = player::active_external_subtitle_url();
+    let any_active = tracks.iter().any(|t| t.selected) || active_external.is_some();
 
     let off_item = mxc::ToggleMenuFlyoutItem::new()?;
     off_item.SetText(&h("Off"))?;
@@ -3080,7 +3184,7 @@ fn show_subtitles_flyout(anchor: &mxc::Button, online_subs: &[Subtitle]) -> Resu
     for track in &tracks {
         let item = mxc::ToggleMenuFlyoutItem::new()?;
         item.SetText(&h(&track.label))?;
-        item.SetIsChecked(track.selected)?;
+        item.SetIsChecked(track.selected && active_external.is_none())?;
         let id = track.id;
         let handler = mux::RoutedEventHandler::new(move |_s, _a| {
             player::select_subtitle_track(Some(id));
@@ -3112,8 +3216,9 @@ fn show_subtitles_flyout(anchor: &mxc::Button, online_subs: &[Subtitle]) -> Resu
             } else {
                 base_label
             };
-            let item = mxc::MenuFlyoutItem::new()?;
+            let item = mxc::ToggleMenuFlyoutItem::new()?;
             item.SetText(&h(&label))?;
+            item.SetIsChecked(active_external.as_deref() == Some(sub.url.as_str()))?;
             let url = sub.url.clone();
             let lang = sub.lang.clone();
             let title = label.clone();
@@ -3132,6 +3237,555 @@ fn show_subtitles_flyout(anchor: &mxc::Button, online_subs: &[Subtitle]) -> Resu
 
     let _ = flyout.ShowAt(&anchor.cast::<mux::FrameworkElement>()?);
     Ok(())
+}
+
+fn force_rerender_current_page() {
+    let snapshot = UI.with(|ui| {
+        let mut guard = ui.borrow_mut();
+        let handles = guard.as_mut()?;
+        handles.last_rendered_rev = 0;
+        Some(handles.store.snapshot())
+    });
+    if let Some(state) = snapshot {
+        let _ = render_state(state);
+    }
+}
+
+fn codec_warning_copy(warning: &player::StreamCodecWarning) -> (String, String) {
+    if warning.missing_hevc && warning.missing_audio_codec {
+        (
+            "HEVC (H.265) Video & Dolby Audio Codecs Required".to_string(),
+            "This stream requires the Windows 11 HEVC Video Extension and Dolby Digital (AC-3 / E-AC-3) audio codec. Install HEVC from the Microsoft Store below, or choose an H.264 + AAC stream.".to_string(),
+        )
+    } else if warning.missing_hevc {
+        (
+            "HEVC (H.265) Video Extension Missing on Windows 11".to_string(),
+            "Windows 11 requires Microsoft's HEVC Video Extensions from the Microsoft Store to hardware-decode HEVC / 4K HDR streams. Install it below and restart playback.".to_string(),
+        )
+    } else if let Some(ref audio) = warning.unsupported_audio_codec {
+        (
+            format!("Unsupported Audio Track: {audio}"),
+            format!(
+                "Windows 11 24H2+ does not include a built-in {audio} decoder, so this track may play without sound. Install Dolby Audio from the Microsoft Store, switch to an AAC/Stereo track in the Audio menu, or open in an external player."
+            ),
+        )
+    } else if let Some(ref video) = warning.unsupported_video_codec {
+        (
+            format!("Unsupported Video Codec: {video}"),
+            format!(
+                "Windows Media Foundation cannot decode {video} on this PC yet. Install the matching Microsoft Store codec extension below or open in an external player."
+            ),
+        )
+    } else if let Some(ref err) = warning.error_message {
+        (
+            "Playback Failed — Required Windows 11 Codec May Be Missing".to_string(),
+            format!(
+                "{err} — Most 4K and 1080p streams need HEVC Video Extensions from the Microsoft Store."
+            ),
+        )
+    } else {
+        (
+            "Windows 11 Media Codec Required".to_string(),
+            "Install HEVC Video Extensions from the Microsoft Store for full 4K & HDR hardware playback.".to_string(),
+        )
+    }
+}
+
+fn build_board_codec_warning_banner(
+    codecs: &player::CodecSupport,
+    store: &Arc<AppStore>,
+) -> Result<mux::UIElement> {
+    let outer = mxc::Border::new()?;
+    outer.SetBackground(&solid_brush(WARNING_SURFACE)?)?;
+    outer.SetBorderBrush(&solid_brush(WARNING_BORDER)?)?;
+    outer.SetBorderThickness(mux::Thickness {
+        Left: 4.0,
+        Top: 1.0,
+        Right: 1.0,
+        Bottom: 1.0,
+    })?;
+    outer.SetCornerRadius(corner_radius(10.0))?;
+    outer.SetPadding(mux::Thickness {
+        Left: 20.0,
+        Top: 16.0,
+        Right: 20.0,
+        Bottom: 16.0,
+    })?;
+    outer.SetMargin(mux::Thickness {
+        Left: 0.0,
+        Top: 0.0,
+        Right: 0.0,
+        Bottom: 10.0,
+    })?;
+
+    let stack = mxc::StackPanel::new()?;
+    stack.SetSpacing(10.0)?;
+
+    let heading_row = mxc::StackPanel::new()?;
+    heading_row.SetOrientation(mxc::Orientation::Horizontal)?;
+    heading_row.SetSpacing(10.0)?;
+    heading_row.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+
+    let warn_icon = mxc::SymbolIcon::CreateInstanceWithSymbol(mxc::Symbol::Important)?;
+    warn_icon.SetForeground(&solid_brush(WARNING_ACCENT)?)?;
+    heading_row.Children()?.Append(&warn_icon)?;
+
+    let heading_text = if !codecs.hevc && !codecs.dolby_audio() {
+        "Action Required: Install HEVC Video Extension & Dolby Audio from Microsoft Store"
+    } else if !codecs.hevc {
+        "Action Required: Install HEVC Video Extension from Microsoft Store"
+    } else {
+        "Recommended: Install Dolby Audio Extension for 5.1 Surround Streams"
+    };
+    let heading_tb = styled_text(heading_text, 17.0, WARNING_ACCENT, Some(FONT_BOLD))?;
+    heading_tb.SetTextWrapping(mux::TextWrapping::WrapWholeWords)?;
+    heading_row.Children()?.Append(&heading_tb)?;
+    stack.Children()?.Append(&heading_row)?;
+
+    let body_text = if !codecs.hevc && !codecs.dolby_audio() {
+        "Windows 11 does not include HEVC (H.265) or Dolby Digital (AC-3 / E-AC-3) codecs out of the box. Install HEVC Video Extensions from the Microsoft Store so 4K, HDR, and modern 1080p streams play smoothly with native Windows 11 hardware acceleration."
+    } else if !codecs.hevc {
+        "HEVC Video Extensions are not installed on this PC. Most 4K HDR and modern 1080p Stremio streams use HEVC (H.265) and will fail to play until you install Microsoft's HEVC extension from the Microsoft Store."
+    } else {
+        "Windows 11 24H2+ removed built-in Dolby Digital (AC-3 / E-AC-3) decoding. Streams with 5.1 Dolby audio may play without sound unless you install Dolby Audio or pick an AAC / Stereo track."
+    };
+    let body_tb = styled_text(body_text, 13.5, TEXT_PRIMARY, None)?;
+    body_tb.SetTextWrapping(mux::TextWrapping::WrapWholeWords)?;
+    stack.Children()?.Append(&body_tb)?;
+
+    let actions = mxc::StackPanel::new()?;
+    actions.SetOrientation(mxc::Orientation::Horizontal)?;
+    actions.SetSpacing(10.0)?;
+    actions.SetMargin(mux::Thickness {
+        Left: 0.0,
+        Top: 2.0,
+        Right: 0.0,
+        Bottom: 0.0,
+    })?;
+
+    if !codecs.hevc {
+        let hevc_btn = warning_accent_button("Install HEVC (Microsoft Store)")?;
+        let hevc_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+            let _ = open_uri(player::MS_STORE_HEVC_URL);
+            Ok(())
+        });
+        hevc_btn.Click(&hevc_handler)?;
+        actions.Children()?.Append(&hevc_btn)?;
+
+        let oem_btn = mxc::Button::new()?;
+        oem_btn.SetContent(&text_content("HEVC (Device Manufacturer)")?)?;
+        oem_btn.SetCornerRadius(corner_radius(6.0))?;
+        let oem_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+            let _ = open_uri(player::MS_STORE_HEVC_OEM_URL);
+            Ok(())
+        });
+        oem_btn.Click(&oem_handler)?;
+        actions.Children()?.Append(&oem_btn)?;
+    }
+
+    if !codecs.dolby_audio() {
+        let dolby_btn = if codecs.hevc {
+            warning_accent_button("Dolby Audio (Microsoft Store)")?
+        } else {
+            let btn = mxc::Button::new()?;
+            btn.SetContent(&text_content("Dolby Audio (Microsoft Store)")?)?;
+            btn.SetCornerRadius(corner_radius(6.0))?;
+            btn
+        };
+        let dolby_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+            let _ = open_uri(player::MS_STORE_DOLBY_URL);
+            Ok(())
+        });
+        dolby_btn.Click(&dolby_handler)?;
+        actions.Children()?.Append(&dolby_btn)?;
+    }
+
+    let settings_btn = mxc::Button::new()?;
+    settings_btn.SetContent(&text_content("Codec Status")?)?;
+    settings_btn.SetCornerRadius(corner_radius(6.0))?;
+    let store_settings = Arc::clone(store);
+    let settings_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+        store_settings.dispatch(AppAction::SetView(View::Settings));
+        Ok(())
+    });
+    settings_btn.Click(&settings_handler)?;
+    actions.Children()?.Append(&settings_btn)?;
+
+    let dismiss_btn = mxc::Button::new()?;
+    dismiss_btn.SetContent(&text_content("Dismiss")?)?;
+    dismiss_btn.SetBackground(&solid_brush(SURFACE_TRANSPARENT)?)?;
+    dismiss_btn.SetBorderThickness(mux::Thickness {
+        Left: 0.0,
+        Top: 0.0,
+        Right: 0.0,
+        Bottom: 0.0,
+    })?;
+    dismiss_btn.SetForeground(&solid_brush(TEXT_SECONDARY)?)?;
+    let dismiss_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+        BOARD_CODEC_BANNER_DISMISSED.store(true, Ordering::SeqCst);
+        force_rerender_current_page();
+        Ok(())
+    });
+    dismiss_btn.Click(&dismiss_handler)?;
+    actions.Children()?.Append(&dismiss_btn)?;
+
+    stack.Children()?.Append(&actions)?;
+    outer.SetChild(&stack)?;
+    Ok(outer.cast()?)
+}
+
+fn build_player_codec_warning_banner(
+    initial: &player::StreamCodecWarning,
+    launch_uri: Option<&str>,
+) -> Result<(mxc::Border, mxc::TextBlock, mxc::TextBlock)> {
+    let banner = mxc::Border::new()?;
+    banner.SetBackground(&solid_brush(WARNING_SURFACE)?)?;
+    banner.SetBorderBrush(&solid_brush(WARNING_BORDER)?)?;
+    banner.SetBorderThickness(mux::Thickness {
+        Left: 4.0,
+        Top: 1.0,
+        Right: 1.0,
+        Bottom: 1.0,
+    })?;
+    banner.SetCornerRadius(corner_radius(10.0))?;
+    banner.SetPadding(mux::Thickness {
+        Left: 20.0,
+        Top: 14.0,
+        Right: 20.0,
+        Bottom: 14.0,
+    })?;
+    banner.SetMargin(mux::Thickness {
+        Left: 24.0,
+        Top: 14.0,
+        Right: 24.0,
+        Bottom: 0.0,
+    })?;
+    banner.SetMaxWidth(820.0)?;
+    banner.SetHorizontalAlignment(mux::HorizontalAlignment::Center)?;
+    banner.SetVerticalAlignment(mux::VerticalAlignment::Top)?;
+    banner.SetVisibility(if initial.is_active() {
+        mux::Visibility::Visible
+    } else {
+        mux::Visibility::Collapsed
+    })?;
+
+    let stack = mxc::StackPanel::new()?;
+    stack.SetSpacing(8.0)?;
+
+    let (title_text, body_text) = codec_warning_copy(initial);
+
+    let header_row = mxc::StackPanel::new()?;
+    header_row.SetOrientation(mxc::Orientation::Horizontal)?;
+    header_row.SetSpacing(10.0)?;
+    header_row.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+
+    let icon = mxc::SymbolIcon::CreateInstanceWithSymbol(mxc::Symbol::Important)?;
+    icon.SetForeground(&solid_brush(WARNING_ACCENT)?)?;
+    header_row.Children()?.Append(&icon)?;
+
+    let title_tb = styled_text(&title_text, 16.0, WARNING_ACCENT, Some(FONT_BOLD))?;
+    title_tb.SetTextWrapping(mux::TextWrapping::WrapWholeWords)?;
+    header_row.Children()?.Append(&title_tb)?;
+    stack.Children()?.Append(&header_row)?;
+
+    let body_tb = styled_text(&body_text, 13.0, TEXT_PRIMARY, None)?;
+    body_tb.SetTextWrapping(mux::TextWrapping::WrapWholeWords)?;
+    stack.Children()?.Append(&body_tb)?;
+
+    let actions = mxc::StackPanel::new()?;
+    actions.SetOrientation(mxc::Orientation::Horizontal)?;
+    actions.SetSpacing(8.0)?;
+    actions.SetMargin(mux::Thickness {
+        Left: 0.0,
+        Top: 4.0,
+        Right: 0.0,
+        Bottom: 0.0,
+    })?;
+
+    let hevc_btn = warning_accent_button("Install HEVC (MS Store)")?;
+    let hevc_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+        let _ = open_uri(player::MS_STORE_HEVC_URL);
+        Ok(())
+    });
+    hevc_btn.Click(&hevc_handler)?;
+    actions.Children()?.Append(&hevc_btn)?;
+
+    let oem_btn = mxc::Button::new()?;
+    oem_btn.SetContent(&text_content("HEVC (OEM)")?)?;
+    oem_btn.SetCornerRadius(corner_radius(6.0))?;
+    let oem_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+        let _ = open_uri(player::MS_STORE_HEVC_OEM_URL);
+        Ok(())
+    });
+    oem_btn.Click(&oem_handler)?;
+    actions.Children()?.Append(&oem_btn)?;
+
+    let dolby_btn = mxc::Button::new()?;
+    dolby_btn.SetContent(&text_content("Dolby Audio (MS Store)")?)?;
+    dolby_btn.SetCornerRadius(corner_radius(6.0))?;
+    let dolby_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+        let _ = open_uri(player::MS_STORE_DOLBY_URL);
+        Ok(())
+    });
+    dolby_btn.Click(&dolby_handler)?;
+    actions.Children()?.Append(&dolby_btn)?;
+
+    if let Some(uri) = launch_uri {
+        let ext_btn = mxc::Button::new()?;
+        ext_btn.SetContent(&text_content("External Player")?)?;
+        ext_btn.SetCornerRadius(corner_radius(6.0))?;
+        let uri_owned = uri.to_string();
+        let ext_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+            let _ = open_uri(&uri_owned);
+            Ok(())
+        });
+        ext_btn.Click(&ext_handler)?;
+        actions.Children()?.Append(&ext_btn)?;
+    }
+
+    let dismiss_btn = mxc::Button::new()?;
+    dismiss_btn.SetContent(&text_content("Dismiss")?)?;
+    dismiss_btn.SetBackground(&solid_brush(SURFACE_TRANSPARENT)?)?;
+    dismiss_btn.SetBorderThickness(mux::Thickness {
+        Left: 0.0,
+        Top: 0.0,
+        Right: 0.0,
+        Bottom: 0.0,
+    })?;
+    dismiss_btn.SetForeground(&solid_brush(TEXT_SECONDARY)?)?;
+    let dismiss_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+        PLAYER_UI.with(|slot| {
+            if let Some(ui) = slot.borrow_mut().as_mut() {
+                ui.warning_dismissed = true;
+                let _ = ui
+                    .codec_warning_banner
+                    .SetVisibility(mux::Visibility::Collapsed);
+            }
+        });
+        Ok(())
+    });
+    dismiss_btn.Click(&dismiss_handler)?;
+    actions.Children()?.Append(&dismiss_btn)?;
+
+    stack.Children()?.Append(&actions)?;
+    banner.SetChild(&stack)?;
+    Ok((banner, title_tb, body_tb))
+}
+
+fn build_settings_codecs_card() -> Result<mux::UIElement> {
+    let codecs = player::codec_support();
+    let card = surface_card()?;
+    if codecs.missing_required_codecs() {
+        card.SetBorderBrush(&solid_brush(WARNING_BORDER)?)?;
+    }
+
+    let stack = mxc::StackPanel::new()?;
+    stack.SetSpacing(12.0)?;
+
+    let title_row = mxc::StackPanel::new()?;
+    title_row.SetOrientation(mxc::Orientation::Horizontal)?;
+    title_row.SetSpacing(10.0)?;
+    title_row.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+    title_row
+        .Children()?
+        .Append(&section_title("Windows 11 Media Codecs")?)?;
+    if codecs.missing_required_codecs() {
+        title_row.Children()?.Append(&account_badge(
+            "Action Required",
+            STATUS_WARN_BG,
+            WARNING_ACCENT,
+        )?)?;
+    } else {
+        title_row
+            .Children()?
+            .Append(&account_badge("All Ready", STATUS_OK_BG, TEXT_PRIMARY)?)?;
+    }
+    stack.Children()?.Append(&title_row)?;
+
+    stack.Children()?.Append(&muted_text(
+        "StremioRS uses native Windows 11 hardware-accelerated playback via Windows Media Foundation. Install these official Microsoft Store extensions for full 4K HEVC, HDR, AV1, and Dolby surround support.",
+    )?)?;
+
+    stack.Children()?.Append(&build_codec_status_row(
+        "HEVC Video Extensions (H.265 / 4K HDR)",
+        "Required for most 4K HDR and modern 1080p streams",
+        codecs.hevc,
+        true,
+        player::MS_STORE_HEVC_URL,
+        Some(("OEM Version", player::MS_STORE_HEVC_OEM_URL)),
+    )?)?;
+
+    stack.Children()?.Append(&build_codec_status_row(
+        "Dolby Digital Audio (AC-3 / E-AC-3)",
+        "Required for 5.1 & Atmos surround tracks on Windows 11 24H2+",
+        codecs.dolby_audio(),
+        true,
+        player::MS_STORE_DOLBY_URL,
+        None,
+    )?)?;
+
+    stack.Children()?.Append(&build_codec_status_row(
+        "AV1 Video Extension",
+        "Hardware-accelerated next-gen streaming",
+        codecs.av1,
+        false,
+        player::MS_STORE_AV1_URL,
+        None,
+    )?)?;
+
+    let recheck_btn = mxc::Button::new()?;
+    recheck_btn.SetContent(&text_content("Re-check Installed Codecs")?)?;
+    recheck_btn.SetCornerRadius(corner_radius(6.0))?;
+    let recheck_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+        let updated = player::recheck_codecs();
+        if !updated.missing_required_codecs() {
+            BOARD_CODEC_BANNER_DISMISSED.store(false, Ordering::SeqCst);
+        }
+        force_rerender_current_page();
+        Ok(())
+    });
+    recheck_btn.Click(&recheck_handler)?;
+    stack.Children()?.Append(&recheck_btn)?;
+
+    card.SetChild(&stack)?;
+    Ok(card.cast()?)
+}
+
+fn build_codec_status_row(
+    name: &str,
+    description: &str,
+    installed: bool,
+    required: bool,
+    store_url: &'static str,
+    secondary_link: Option<(&'static str, &'static str)>,
+) -> Result<mux::UIElement> {
+    let row_card = mxc::Border::new()?;
+    row_card.SetBackground(&solid_brush(SURFACE_CARD_ELEVATED)?)?;
+    row_card.SetCornerRadius(corner_radius(8.0))?;
+    row_card.SetPadding(mux::Thickness {
+        Left: 14.0,
+        Top: 12.0,
+        Right: 14.0,
+        Bottom: 12.0,
+    })?;
+
+    let grid = mxc::Grid::new()?;
+    let cols = grid.ColumnDefinitions()?;
+    let c0 = mxc::ColumnDefinition::new()?;
+    c0.SetWidth(mux::GridLength {
+        Value: 1.0,
+        GridUnitType: mux::GridUnitType::Star,
+    })?;
+    let c1 = mxc::ColumnDefinition::new()?;
+    c1.SetWidth(mux::GridLength {
+        Value: 1.0,
+        GridUnitType: mux::GridUnitType::Auto,
+    })?;
+    cols.Append(&c0)?;
+    cols.Append(&c1)?;
+
+    let left = mxc::StackPanel::new()?;
+    left.SetSpacing(4.0)?;
+    left.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+
+    let name_line = mxc::StackPanel::new()?;
+    name_line.SetOrientation(mxc::Orientation::Horizontal)?;
+    name_line.SetSpacing(8.0)?;
+    name_line.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+    name_line.Children()?.Append(&styled_text(
+        name,
+        14.0,
+        TEXT_PRIMARY,
+        Some(FONT_SEMIBOLD),
+    )?)?;
+    let (badge_label, badge_bg, badge_fg) = if installed {
+        ("✓ Installed", STATUS_OK_BG, TEXT_PRIMARY)
+    } else if required {
+        ("⚠ Missing — Required", STATUS_WARN_BG, WARNING_ACCENT)
+    } else {
+        ("Not Installed", SURFACE_CARD, TEXT_SECONDARY)
+    };
+    name_line
+        .Children()?
+        .Append(&account_badge(badge_label, badge_bg, badge_fg)?)?;
+    left.Children()?.Append(&name_line)?;
+
+    let desc_tb = styled_text(description, 12.0, TEXT_MUTED, None)?;
+    desc_tb.SetTextWrapping(mux::TextWrapping::WrapWholeWords)?;
+    left.Children()?.Append(&desc_tb)?;
+    mxc::Grid::SetColumn(&left, 0)?;
+    grid.Children()?.Append(&left)?;
+
+    if !installed {
+        let btns = mxc::StackPanel::new()?;
+        btns.SetOrientation(mxc::Orientation::Horizontal)?;
+        btns.SetSpacing(6.0)?;
+        btns.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+        btns.SetMargin(mux::Thickness {
+            Left: 12.0,
+            Top: 0.0,
+            Right: 0.0,
+            Bottom: 0.0,
+        })?;
+
+        let primary = if required {
+            warning_accent_button("Microsoft Store")?
+        } else {
+            let b = mxc::Button::new()?;
+            b.SetContent(&text_content("Microsoft Store")?)?;
+            b.SetCornerRadius(corner_radius(6.0))?;
+            b
+        };
+        let p_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+            let _ = open_uri(store_url);
+            Ok(())
+        });
+        primary.Click(&p_handler)?;
+        btns.Children()?.Append(&primary)?;
+
+        if let Some((sec_label, sec_url)) = secondary_link {
+            let sec_btn = mxc::Button::new()?;
+            sec_btn.SetContent(&text_content(sec_label)?)?;
+            sec_btn.SetCornerRadius(corner_radius(6.0))?;
+            let s_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+                let _ = open_uri(sec_url);
+                Ok(())
+            });
+            sec_btn.Click(&s_handler)?;
+            btns.Children()?.Append(&sec_btn)?;
+        }
+
+        mxc::Grid::SetColumn(&btns, 1)?;
+        grid.Children()?.Append(&btns)?;
+    }
+
+    row_card.SetChild(&grid)?;
+    Ok(row_card.cast()?)
+}
+
+fn warning_accent_button(label: &str) -> Result<mxc::Button> {
+    let btn = mxc::Button::new()?;
+    btn.SetContent(&styled_text(
+        label,
+        13.0,
+        WARNING_TEXT_DARK,
+        Some(FONT_SEMIBOLD),
+    )?)?;
+    btn.SetCornerRadius(corner_radius(6.0))?;
+    btn.SetPadding(mux::Thickness {
+        Left: 14.0,
+        Top: 7.0,
+        Right: 14.0,
+        Bottom: 7.0,
+    })?;
+    btn.SetBackground(&solid_brush(WARNING_ACCENT)?)?;
+    btn.SetBorderThickness(mux::Thickness {
+        Left: 0.0,
+        Top: 0.0,
+        Right: 0.0,
+        Bottom: 0.0,
+    })?;
+    Ok(btn)
 }
 
 fn set_slider_value(slider: &mxc::Slider, value: f64) -> Result<()> {
@@ -3587,7 +4241,10 @@ fn build_settings_page(
     acct_card.SetChild(&acct_stack)?;
     panel.Children()?.Append(&acct_card)?;
 
-    // 2. Interface (Windows 11 Native Mica)
+    // 2. Windows 11 Media Codecs (HEVC, Dolby Digital AC-3/E-AC-3, AV1 + MS Store install links)
+    panel.Children()?.Append(&build_settings_codecs_card()?)?;
+
+    // 3. Interface (Windows 11 Native Mica)
     let mica_card = surface_card()?;
     let mica_stack = mxc::StackPanel::new()?;
     mica_stack.SetSpacing(10.0)?;

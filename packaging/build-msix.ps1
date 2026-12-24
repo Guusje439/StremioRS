@@ -45,10 +45,6 @@ if (Test-Path $staging) {
 New-Item -ItemType Directory -Force -Path $assets | Out-Null
 Copy-Item $executable $staging
 Copy-Item $bootstrap $staging
-$libmpv = Join-Path $releaseDirectory "libmpv-2.dll"
-if (Test-Path $libmpv) {
-    Copy-Item $libmpv $staging
-}
 Copy-Item (Join-Path $PSScriptRoot "assets\*") $assets -Recurse
 
 $manifestDocument = [xml](Get-Content (Join-Path $PSScriptRoot "AppxManifest.xml") -Raw)
