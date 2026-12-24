@@ -2593,8 +2593,9 @@ fn build_player_page(
     let seek_slider = mxc::Slider::new()?;
     seek_slider.SetMinimum(0.0)?;
     seek_slider.SetMaximum(100.0)?;
+    let _ = seek_slider.SetIsThumbToolTipEnabled(false);
     set_slider_value(&seek_slider, 0.0)?;
-    set_accessibility(&seek_slider, "Playback timeline", "Seek playback");
+    let _ = AutomationProperties::SetName(&seek_slider, &h("Playback timeline"));
     seek_slider.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
     seek_slider.SetMargin(mux::Thickness {
         Left: 8.0,
