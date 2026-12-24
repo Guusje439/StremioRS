@@ -2450,7 +2450,7 @@ fn build_player_page(
     let seek_slider = mxc::Slider::new()?;
     seek_slider.SetMinimum(0.0)?;
     seek_slider.SetMaximum(100.0)?;
-    seek_slider.SetValue(0.0)?;
+    set_slider_value(&seek_slider, 0.0)?;
     seek_slider.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
     seek_slider.SetMargin(mux::Thickness {
         Left: 6.0,
@@ -2528,7 +2528,7 @@ fn build_player_page(
     let vol_slider = mxc::Slider::new()?;
     vol_slider.SetMinimum(0.0)?;
     vol_slider.SetMaximum(100.0)?;
-    vol_slider.SetValue(100.0)?;
+    set_slider_value(&vol_slider, 100.0)?;
     vol_slider.SetWidth(96.0)?;
     vol_slider.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
     let vol_handler = RangeBaseValueChangedEventHandler::new(move |_s, args| {
@@ -2681,7 +2681,7 @@ fn tick_player_ui() {
         ui.syncing_seek = true;
         if dur > 1.0 {
             let _ = ui.seek_slider.SetMaximum(dur);
-            let _ = ui.seek_slider.SetValue(pos.min(dur));
+            let _ = set_slider_value(&ui.seek_slider, pos.min(dur));
             let _ = ui.duration_tb.SetText(&h(&format_duration(dur)));
         }
         let _ = ui.elapsed_tb.SetText(&h(&format_duration(pos)));
@@ -2699,6 +2699,12 @@ fn tick_player_ui() {
             }
         }
     });
+}
+
+fn set_slider_value(slider: &mxc::Slider, value: f64) -> Result<()> {
+    let prop = mxc::Primitives::RangeBase::ValueProperty()?;
+    let boxed = windows::Foundation::PropertyValue::CreateDouble(value)?;
+    slider.SetValue(&prop, &boxed)
 }
 
 fn format_duration(seconds: f64) -> String {
