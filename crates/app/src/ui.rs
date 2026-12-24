@@ -2834,12 +2834,8 @@ fn build_player_page(
     right_row.Children()?.Append(&vol_slider)?;
 
     // Native Windows 11 WinUI 3 Audio Language MenuFlyout picker
-    let audio_btn = fluent_icon_button(
-        mxc::Symbol::Audio,
-        36.0,
-        "Audio language",
-        "Audio language",
-    )?;
+    let audio_btn =
+        fluent_icon_button(mxc::Symbol::Audio, 36.0, "Audio language", "Audio language")?;
     let audio_handler = mux::RoutedEventHandler::new(move |sender, _a| {
         if let Some(btn) = sender.as_ref().and_then(|s| s.cast::<mxc::Button>().ok()) {
             let _ = show_audio_language_flyout(&btn);
