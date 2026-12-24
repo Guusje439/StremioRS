@@ -175,7 +175,7 @@ impl Dx12VideoPlayer {
         self.update_smtc(title, poster_url);
         self.media_player.Play()?;
         self.current_url = url.to_string();
-        tracing::info!("Started DirectX 12 + Windows Media Foundation playback: {title}");
+        tracing::info!("Started native hardware-accelerated playback: {title}");
         Ok(())
     }
 
@@ -257,6 +257,54 @@ pub fn seek_relative(delta_seconds: i64) {
             }
         }
     });
+}
+
+pub fn seek_to_seconds(seconds: f64) {
+    NATIVE_PLAYER.with(|slot| {
+        let guard = slot.borrow();
+        let Some(player) = guard.as_ref() else {
+            return;
+        };
+        if let Ok(session) = player.media_player.PlaybackSession() {
+            let target = (seconds.max(0.0) * TICKS_PER_SECOND as f64) as i64;
+            let _ = session.SetPosition(TimeSpan { Duration: target });
+        }
+    });
+}
+
+pub fn set_volume(volume: f64) {
+    NATIVE_PLAYER.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(player) = guard.as_mut() else {
+            return;
+        };
+        let clamped = volume.clamp(0.0, 1.0);
+        if clamped > 0.0 && player.muted {
+            player.muted = false;
+            let _ = player.media_player.SetIsMuted(false);
+        }
+        let _ = player.media_player.SetVolume(clamped);
+    });
+}
+
+/// Returns `(position_seconds, duration_seconds, is_playing)` for live Windows 11 player UI updates.
+pub fn playback_progress() -> Option<(f64, f64, bool)> {
+    NATIVE_PLAYER.with(|slot| {
+        let guard = slot.borrow();
+        let player = guard.as_ref()?;
+        let session = player.media_player.PlaybackSession().ok()?;
+        let pos = session.Position().ok()?.Duration.max(0) as f64 / TICKS_PER_SECOND as f64;
+        let dur = session
+            .NaturalDuration()
+            .ok()
+            .map(|d| d.Duration.max(0) as f64 / TICKS_PER_SECOND as f64)
+            .unwrap_or(0.0);
+        let is_playing = session
+            .PlaybackState()
+            .map(|st| st == MediaPlaybackState::Playing)
+            .unwrap_or(false);
+        Some((pos, dur, is_playing))
+    })
 }
 
 pub fn toggle_mute() -> bool {

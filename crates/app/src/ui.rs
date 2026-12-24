@@ -5,6 +5,7 @@ use crate::mica::{
 use crate::player;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use stremio_core_rs::addon::AddonResource;
 use stremio_core_rs::{AppAction, AppState, AppStore, CatalogItem, LibraryItem, Stream, View};
@@ -16,6 +17,7 @@ use windows_app::Microsoft::UI::Dispatching::{DispatcherQueue, DispatcherQueueHa
 use windows_app::Microsoft::UI::Windowing::AppWindow;
 use windows_app::Microsoft::UI::Xaml as mux;
 use windows_app::Microsoft::UI::Xaml::Controls as mxc;
+use windows_app::Microsoft::UI::Xaml::Controls::Primitives::RangeBaseValueChangedEventHandler;
 use windows_app::Microsoft::UI::Xaml::Controls::XamlControlsResources;
 use windows_app::Microsoft::UI::Xaml::Markup::{
     IXamlMetadataProvider, IXamlMetadataProvider_Impl, XmlnsDefinition,
@@ -45,7 +47,9 @@ const SURFACE_CARD_ELEVATED: u32 = 0x9E_1D_1B_2E;
 const SURFACE_CARD_ACTIVE: u32 = 0xB0_2B_25_4A;
 const SURFACE_POSTER_FALLBACK: u32 = 0xCC_20_1E_30;
 const SURFACE_HERO_SCRIM: u32 = 0xC4_0B_0A_14;
-const SURFACE_PLAYER_BAR: u32 = 0xCC_0C_0B_14;
+const SURFACE_PLAYER_BAR: u32 = 0xD8_16_16_20;
+const SURFACE_PLAYER_PILL: u32 = 0xCC_14_14_1E;
+const SURFACE_PLAYER_BTN: u32 = 0x30_FF_FF_FF;
 const BORDER_SUBTLE: u32 = 0x22_FF_FF_FF;
 const BORDER_ACCENT: u32 = 0xE6_7B_5B_F5;
 const STREMIO_PURPLE: u32 = 0xFF_7B_5B_F5;
@@ -64,6 +68,7 @@ pub struct App {
 
 struct UiHandles {
     window: Window,
+    dispatcher_queue: DispatcherQueue,
     app_window: Option<AppWindow>,
     backdrop: Option<BackdropController>,
     rail_host: mxc::Border,
@@ -79,8 +84,25 @@ struct UiHandles {
     last_rendered_rev: u64,
 }
 
+struct PlayerUiHandles {
+    seek_slider: mxc::Slider,
+    elapsed_tb: mxc::TextBlock,
+    duration_tb: mxc::TextBlock,
+    play_pause_btn: mxc::Button,
+    syncing_seek: bool,
+    last_playing: Option<bool>,
+    poller_alive: Arc<AtomicBool>,
+}
+
+impl Drop for PlayerUiHandles {
+    fn drop(&mut self) {
+        self.poller_alive.store(false, Ordering::Relaxed);
+    }
+}
+
 thread_local! {
     static UI: RefCell<Option<UiHandles>> = RefCell::new(None);
+    static PLAYER_UI: RefCell<Option<PlayerUiHandles>> = RefCell::new(None);
     static IMAGE_CACHE: RefCell<HashMap<(String, i32), mxm::Imaging::BitmapImage>> =
         RefCell::new(HashMap::new());
 }
@@ -88,6 +110,7 @@ thread_local! {
 /// Releases all WinUI/WinRT COM handles stored in thread-local state before WinUI/COM shutdown.
 /// Prevents `combase.dll` access violations when thread-locals drop after `Application::Start`.
 pub fn shutdown_ui() {
+    PLAYER_UI.with(|slot| *slot.borrow_mut() = None);
     player::shutdown();
     crate::dx12::shutdown();
     IMAGE_CACHE.with(|cache| cache.borrow_mut().clear());
@@ -158,6 +181,7 @@ impl IApplicationOverrides_Impl for App {
 
         let handles = UiHandles {
             window: window.clone(),
+            dispatcher_queue: dispatcher_queue.clone(),
             app_window,
             backdrop,
             rail_host,
@@ -766,6 +790,7 @@ fn render_state(state: AppState) -> Result<()> {
         handles.last_rendered_rev = state.content_rev;
 
         if state.active_view != View::Player {
+            PLAYER_UI.with(|slot| *slot.borrow_mut() = None);
             player::shutdown();
         }
 
@@ -804,7 +829,10 @@ fn render_state(state: AppState) -> Result<()> {
             View::Addons => build_addons_page(&state, &handles.store)?,
             View::Search => build_search_page(&state, &handles.store)?,
             View::Detail => build_detail_page(&state, &handles.store)?,
-            View::Player => build_player_page(&state, &handles.store)?,
+            View::Player => {
+                let dq = handles.dispatcher_queue.clone();
+                build_player_page(&state, &handles.store, dq)?
+            }
             View::Settings => {
                 build_settings_page(&state, &handles.store, backdrop_label, backdrop_style)?
             }
@@ -2237,85 +2265,30 @@ fn build_detail_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
     Ok(root.cast()?)
 }
 
-/// Dedicated Default Stremio Cinema Player View backed by DirectX 12 + Windows Media Foundation + SMTC.
-fn build_player_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIElement> {
+/// Native Windows 11 Media Player cinema view with floating Fluent header & transport bar.
+fn build_player_page(
+    state: &AppState,
+    store: &Arc<AppStore>,
+    dispatcher_queue: DispatcherQueue,
+) -> Result<mux::UIElement> {
     let root = mxc::Grid::new()?;
-    root.SetBackground(&solid_brush(0xFF_05_05_09)?)?;
-
-    let rows = root.RowDefinitions()?;
-    let top_row = mxc::RowDefinition::new()?;
-    top_row.SetHeight(mux::GridLength {
-        Value: 52.0,
-        GridUnitType: mux::GridUnitType::Pixel,
-    })?;
-    let video_row = mxc::RowDefinition::new()?;
-    video_row.SetHeight(mux::GridLength {
-        Value: 1.0,
-        GridUnitType: mux::GridUnitType::Star,
-    })?;
-    let bar_row = mxc::RowDefinition::new()?;
-    bar_row.SetHeight(mux::GridLength {
-        Value: 64.0,
-        GridUnitType: mux::GridUnitType::Pixel,
-    })?;
-    rows.Append(&top_row)?;
-    rows.Append(&video_row)?;
-    rows.Append(&bar_row)?;
+    root.SetBackground(&solid_brush(0xFF_00_00_00)?)?;
 
     let title_str = state
         .selected_meta
         .as_ref()
         .map(|m| m.name.as_str())
-        .unwrap_or("StremioRS Player");
+        .unwrap_or("StremioRS");
     let stream_label = state
         .active_stream
         .as_ref()
         .map(|s| single_line(&s.display_title()))
-        .unwrap_or_else(|| "DirectX 12 Stream".to_string());
+        .unwrap_or_else(|| "Now Playing".to_string());
 
-    // Top player bar
-    let top_bar = mxc::Grid::new()?;
-    top_bar.SetBackground(&solid_brush(SURFACE_PLAYER_BAR)?)?;
-    top_bar.SetPadding(mux::Thickness {
-        Left: 18.0,
-        Top: 8.0,
-        Right: 18.0,
-        Bottom: 8.0,
-    })?;
-    mxc::Grid::SetRow(&top_bar, 0)?;
-
-    let top_stack = mxc::StackPanel::new()?;
-    top_stack.SetOrientation(mxc::Orientation::Horizontal)?;
-    top_stack.SetSpacing(14.0)?;
-    top_stack.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
-
-    let close_btn = mxc::Button::new()?;
-    close_btn.SetContent(&text_content("←  Back to Details")?)?;
-    let store_close = Arc::clone(store);
-    let close_handler = mux::RoutedEventHandler::new(move |_s, _a| {
-        player::shutdown();
-        store_close.dispatch(AppAction::ClosePlayer);
-        Ok(())
-    });
-    close_btn.Click(&close_handler)?;
-    top_stack.Children()?.Append(&close_btn)?;
-
-    let title_tb = styled_text(
-        &format!("{title_str}  —  {stream_label}"),
-        15.0,
-        TEXT_PRIMARY,
-        Some(FONT_SEMIBOLD),
-    )?;
-    title_tb.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
-    top_stack.Children()?.Append(&title_tb)?;
-    top_bar.Children()?.Append(&top_stack)?;
-    root.Children()?.Append(&top_bar)?;
-
-    // Center full-area DirectX 12 SwapChainPanel with automatic aspect-preserving GPU matrix scaling
+    // 1. Edge-to-edge hardware-accelerated video surface filling 100% of the player canvas
     let playback_panel = mxc::SwapChainPanel::new()?;
     playback_panel.SetHorizontalAlignment(mux::HorizontalAlignment::Stretch)?;
     playback_panel.SetVerticalAlignment(mux::VerticalAlignment::Stretch)?;
-    mxc::Grid::SetRow(&playback_panel, 1)?;
     root.Children()?.Append(&playback_panel)?;
 
     let server_url = state.preferences.streaming_server_url.as_str();
@@ -2331,7 +2304,7 @@ fn build_player_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
 
     if let Some(ref play_url) = embedded_url {
         if let Err(err) = player::attach_and_play(&playback_panel, play_url, title_str, poster) {
-            tracing::warn!("DirectX 12 MediaPlayer fallback to DX12 clear surface: {err}");
+            tracing::warn!("Media player fallback to cleared surface: {err}");
             let _ = crate::dx12::attach(&playback_panel);
         } else {
             let size_handler = mux::SizeChangedEventHandler::new(move |sender, args| {
@@ -2354,71 +2327,299 @@ fn build_player_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
             });
             let _ = playback_panel.SizeChanged(&size_handler);
 
-            // Also apply initial viewport fit right away using current window bounds.
             let sx = playback_panel.CompositionScaleX().unwrap_or(1.0);
             let sy = playback_panel.CompositionScaleY().unwrap_or(1.0);
             let init_w = (state.preferences.window_width as f64).max(960.0);
-            let init_h = ((state.preferences.window_height as f64) - 170.0).max(540.0);
+            let init_h = ((state.preferences.window_height as f64) - 56.0).max(540.0);
             player::update_viewport(init_w, init_h, sx, sy);
         }
     } else {
         let _ = crate::dx12::attach(&playback_panel);
     }
 
-    // Bottom Stremio floating-style transport control bar
-    let bottom_bar = mxc::Grid::new()?;
-    bottom_bar.SetBackground(&solid_brush(SURFACE_PLAYER_BAR)?)?;
-    bottom_bar.SetPadding(mux::Thickness {
-        Left: 24.0,
-        Top: 10.0,
-        Right: 24.0,
-        Bottom: 10.0,
+    // 2. Floating Windows 11 top title pill (Back button + Title + Source subtitle)
+    let top_pill = mxc::Border::new()?;
+    top_pill.SetBackground(&solid_brush(SURFACE_PLAYER_PILL)?)?;
+    top_pill.SetBorderBrush(&solid_brush(BORDER_SUBTLE)?)?;
+    top_pill.SetBorderThickness(mux::Thickness {
+        Left: 1.0,
+        Top: 1.0,
+        Right: 1.0,
+        Bottom: 1.0,
     })?;
-    mxc::Grid::SetRow(&bottom_bar, 2)?;
+    top_pill.SetCornerRadius(corner_radius(12.0))?;
+    top_pill.SetPadding(mux::Thickness {
+        Left: 10.0,
+        Top: 8.0,
+        Right: 18.0,
+        Bottom: 8.0,
+    })?;
+    top_pill.SetMargin(mux::Thickness {
+        Left: 20.0,
+        Top: 16.0,
+        Right: 20.0,
+        Bottom: 0.0,
+    })?;
+    top_pill.SetHorizontalAlignment(mux::HorizontalAlignment::Left)?;
+    top_pill.SetVerticalAlignment(mux::VerticalAlignment::Top)?;
 
-    let controls = mxc::StackPanel::new()?;
-    controls.SetOrientation(mxc::Orientation::Horizontal)?;
-    controls.SetSpacing(10.0)?;
-    controls.SetHorizontalAlignment(mux::HorizontalAlignment::Center)?;
-    controls.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+    let top_row = mxc::StackPanel::new()?;
+    top_row.SetOrientation(mxc::Orientation::Horizontal)?;
+    top_row.SetSpacing(12.0)?;
+    top_row.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
 
-    let play_btn = accent_button("Play / Pause")?;
-    let play_handler = mux::RoutedEventHandler::new(move |_s, _a| {
-        let _ = player::toggle_play_pause();
+    let close_btn = player_circle_button(mxc::Symbol::Back, 36.0)?;
+    let store_close = Arc::clone(store);
+    let close_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+        PLAYER_UI.with(|slot| *slot.borrow_mut() = None);
+        player::shutdown();
+        store_close.dispatch(AppAction::ClosePlayer);
         Ok(())
     });
-    play_btn.Click(&play_handler)?;
-    controls.Children()?.Append(&play_btn)?;
+    close_btn.Click(&close_handler)?;
+    top_row.Children()?.Append(&close_btn)?;
 
-    let back15 = mxc::Button::new()?;
-    back15.SetContent(&text_content("-15s")?)?;
-    let back15_handler = mux::RoutedEventHandler::new(move |_s, _a| {
-        player::seek_relative(-15);
+    let title_stack = mxc::StackPanel::new()?;
+    title_stack.SetSpacing(1.0)?;
+    title_stack.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+    let title_tb = styled_text(title_str, 15.0, TEXT_PRIMARY, Some(FONT_SEMIBOLD))?;
+    title_tb.SetMaxLines(1)?;
+    title_tb.SetTextTrimming(mux::TextTrimming::CharacterEllipsis)?;
+    title_stack.Children()?.Append(&title_tb)?;
+    let sub_tb = styled_text(&stream_label, 12.0, TEXT_MUTED, None)?;
+    sub_tb.SetMaxLines(1)?;
+    sub_tb.SetTextTrimming(mux::TextTrimming::CharacterEllipsis)?;
+    title_stack.Children()?.Append(&sub_tb)?;
+    top_row.Children()?.Append(&title_stack)?;
+
+    top_pill.SetChild(&top_row)?;
+    root.Children()?.Append(&top_pill)?;
+
+    // 3. Floating Windows 11 Media Player bottom transport bar (Timeline Slider + 3-Zone Controls)
+    let transport_card = mxc::Border::new()?;
+    transport_card.SetBackground(&solid_brush(SURFACE_PLAYER_BAR)?)?;
+    transport_card.SetBorderBrush(&solid_brush(BORDER_SUBTLE)?)?;
+    transport_card.SetBorderThickness(mux::Thickness {
+        Left: 1.0,
+        Top: 1.0,
+        Right: 1.0,
+        Bottom: 1.0,
+    })?;
+    transport_card.SetCornerRadius(corner_radius(14.0))?;
+    transport_card.SetPadding(mux::Thickness {
+        Left: 20.0,
+        Top: 10.0,
+        Right: 20.0,
+        Bottom: 12.0,
+    })?;
+    transport_card.SetMargin(mux::Thickness {
+        Left: 24.0,
+        Top: 0.0,
+        Right: 24.0,
+        Bottom: 20.0,
+    })?;
+    transport_card.SetWidth(760.0)?;
+    transport_card.SetHorizontalAlignment(mux::HorizontalAlignment::Center)?;
+    transport_card.SetVerticalAlignment(mux::VerticalAlignment::Bottom)?;
+
+    let transport_stack = mxc::StackPanel::new()?;
+    transport_stack.SetSpacing(8.0)?;
+
+    // Row 1: Elapsed | Seek Slider | Duration
+    let timeline_grid = mxc::Grid::new()?;
+    let tcols = timeline_grid.ColumnDefinitions()?;
+    for (val, unit) in [
+        (56.0, mux::GridUnitType::Pixel),
+        (1.0, mux::GridUnitType::Star),
+        (56.0, mux::GridUnitType::Pixel),
+    ] {
+        let cd = mxc::ColumnDefinition::new()?;
+        cd.SetWidth(mux::GridLength {
+            Value: val,
+            GridUnitType: unit,
+        })?;
+        tcols.Append(&cd)?;
+    }
+
+    let elapsed_tb = styled_text("0:00", 12.0, TEXT_SECONDARY, None)?;
+    elapsed_tb.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+    elapsed_tb.SetHorizontalAlignment(mux::HorizontalAlignment::Left)?;
+    mxc::Grid::SetColumn(&elapsed_tb, 0)?;
+    timeline_grid.Children()?.Append(&elapsed_tb)?;
+
+    let seek_slider = mxc::Slider::new()?;
+    seek_slider.SetMinimum(0.0)?;
+    seek_slider.SetMaximum(100.0)?;
+    seek_slider.SetValue(0.0)?;
+    seek_slider.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+    seek_slider.SetMargin(mux::Thickness {
+        Left: 6.0,
+        Top: 0.0,
+        Right: 6.0,
+        Bottom: 0.0,
+    })?;
+    let seek_handler = RangeBaseValueChangedEventHandler::new(move |_sender, args| {
+        let is_syncing =
+            PLAYER_UI.with(|slot| slot.borrow().as_ref().map(|p| p.syncing_seek).unwrap_or(false));
+        if is_syncing {
+            return Ok(());
+        }
+        if let Some(args) = args {
+            if let Ok(val) = args.NewValue() {
+                player::seek_to_seconds(val);
+            }
+        }
         Ok(())
     });
-    back15.Click(&back15_handler)?;
-    controls.Children()?.Append(&back15)?;
+    let _ = seek_slider.ValueChanged(&seek_handler);
+    mxc::Grid::SetColumn(&seek_slider, 1)?;
+    timeline_grid.Children()?.Append(&seek_slider)?;
 
-    let fwd15 = mxc::Button::new()?;
-    fwd15.SetContent(&text_content("+15s")?)?;
-    let fwd15_handler = mux::RoutedEventHandler::new(move |_s, _a| {
-        player::seek_relative(15);
-        Ok(())
-    });
-    fwd15.Click(&fwd15_handler)?;
-    controls.Children()?.Append(&fwd15)?;
+    let duration_tb = styled_text("0:00", 12.0, TEXT_MUTED, None)?;
+    duration_tb.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+    duration_tb.SetHorizontalAlignment(mux::HorizontalAlignment::Right)?;
+    mxc::Grid::SetColumn(&duration_tb, 2)?;
+    timeline_grid.Children()?.Append(&duration_tb)?;
 
-    let mute_btn = mxc::Button::new()?;
-    mute_btn.SetContent(&text_content("Mute")?)?;
-    let mute_handler = mux::RoutedEventHandler::new(move |_s, _a| {
-        let _ = player::toggle_mute();
+    transport_stack.Children()?.Append(&timeline_grid)?;
+
+    // Row 2: Windows 11 3-Zone Controls (Left: Volume | Center: -10s, Play/Pause, +30s | Right: External, Fullscreen)
+    let controls_grid = mxc::Grid::new()?;
+    let ccols = controls_grid.ColumnDefinitions()?;
+    for (val, unit) in [
+        (1.0, mux::GridUnitType::Star),
+        (1.0, mux::GridUnitType::Auto),
+        (1.0, mux::GridUnitType::Star),
+    ] {
+        let cd = mxc::ColumnDefinition::new()?;
+        cd.SetWidth(mux::GridLength {
+            Value: val,
+            GridUnitType: unit,
+        })?;
+        ccols.Append(&cd)?;
+    }
+
+    // Left Zone: Mute button + Volume slider
+    let vol_row = mxc::StackPanel::new()?;
+    vol_row.SetOrientation(mxc::Orientation::Horizontal)?;
+    vol_row.SetSpacing(8.0)?;
+    vol_row.SetHorizontalAlignment(mux::HorizontalAlignment::Left)?;
+    vol_row.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+    mxc::Grid::SetColumn(&vol_row, 0)?;
+
+    let mute_btn = player_circle_button(mxc::Symbol::Volume, 34.0)?;
+    let mute_handler = mux::RoutedEventHandler::new(move |sender, _a| {
+        let muted = player::toggle_mute();
+        if let Some(btn) = sender.as_ref().and_then(|s| s.cast::<mxc::Button>().ok()) {
+            let sym = if muted {
+                mxc::Symbol::Mute
+            } else {
+                mxc::Symbol::Volume
+            };
+            if let Ok(icon) = mxc::SymbolIcon::CreateInstanceWithSymbol(sym) {
+                let _ = btn.SetContent(&icon);
+            }
+        }
         Ok(())
     });
     mute_btn.Click(&mute_handler)?;
-    controls.Children()?.Append(&mute_btn)?;
+    vol_row.Children()?.Append(&mute_btn)?;
 
-    let fs_btn = mxc::Button::new()?;
-    fs_btn.SetContent(&text_content("Fullscreen")?)?;
+    let vol_slider = mxc::Slider::new()?;
+    vol_slider.SetMinimum(0.0)?;
+    vol_slider.SetMaximum(100.0)?;
+    vol_slider.SetValue(100.0)?;
+    vol_slider.SetWidth(96.0)?;
+    vol_slider.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+    let vol_handler = RangeBaseValueChangedEventHandler::new(move |_s, args| {
+        if let Some(args) = args {
+            if let Ok(val) = args.NewValue() {
+                player::set_volume(val / 100.0);
+            }
+        }
+        Ok(())
+    });
+    let _ = vol_slider.ValueChanged(&vol_handler);
+    vol_row.Children()?.Append(&vol_slider)?;
+    controls_grid.Children()?.Append(&vol_row)?;
+
+    // Center Zone: Skip Back 10s, Large Circular Play/Pause, Skip Forward 30s
+    let center_row = mxc::StackPanel::new()?;
+    center_row.SetOrientation(mxc::Orientation::Horizontal)?;
+    center_row.SetSpacing(14.0)?;
+    center_row.SetHorizontalAlignment(mux::HorizontalAlignment::Center)?;
+    center_row.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+    mxc::Grid::SetColumn(&center_row, 1)?;
+
+    let back10 = player_circle_button(mxc::Symbol::Previous, 36.0)?;
+    let back10_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+        player::seek_relative(-10);
+        Ok(())
+    });
+    back10.Click(&back10_handler)?;
+    center_row.Children()?.Append(&back10)?;
+
+    let play_pause_btn = mxc::Button::new()?;
+    play_pause_btn.SetWidth(44.0)?;
+    play_pause_btn.SetHeight(44.0)?;
+    play_pause_btn.SetPadding(mux::Thickness {
+        Left: 0.0,
+        Top: 0.0,
+        Right: 0.0,
+        Bottom: 0.0,
+    })?;
+    play_pause_btn.SetCornerRadius(corner_radius(22.0))?;
+    play_pause_btn.SetBackground(&solid_brush(STREMIO_PURPLE)?)?;
+    play_pause_btn.SetForeground(&solid_brush(TEXT_PRIMARY)?)?;
+    play_pause_btn.SetBorderBrush(&solid_brush(BORDER_ACCENT)?)?;
+    play_pause_btn.SetContent(&mxc::SymbolIcon::CreateInstanceWithSymbol(
+        mxc::Symbol::Pause,
+    )?)?;
+    let play_handler = mux::RoutedEventHandler::new(move |sender, _a| {
+        let now_playing = player::toggle_play_pause();
+        if let Some(btn) = sender.as_ref().and_then(|s| s.cast::<mxc::Button>().ok()) {
+            let sym = if now_playing {
+                mxc::Symbol::Pause
+            } else {
+                mxc::Symbol::Play
+            };
+            if let Ok(icon) = mxc::SymbolIcon::CreateInstanceWithSymbol(sym) {
+                let _ = btn.SetContent(&icon);
+            }
+        }
+        Ok(())
+    });
+    play_pause_btn.Click(&play_handler)?;
+    center_row.Children()?.Append(&play_pause_btn)?;
+
+    let fwd30 = player_circle_button(mxc::Symbol::Next, 36.0)?;
+    let fwd30_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+        player::seek_relative(30);
+        Ok(())
+    });
+    fwd30.Click(&fwd30_handler)?;
+    center_row.Children()?.Append(&fwd30)?;
+    controls_grid.Children()?.Append(&center_row)?;
+
+    // Right Zone: Open External + Fullscreen
+    let right_row = mxc::StackPanel::new()?;
+    right_row.SetOrientation(mxc::Orientation::Horizontal)?;
+    right_row.SetSpacing(8.0)?;
+    right_row.SetHorizontalAlignment(mux::HorizontalAlignment::Right)?;
+    right_row.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+    mxc::Grid::SetColumn(&right_row, 2)?;
+
+    if let Some(uri) = launch_uri {
+        let ext_btn = player_circle_button(mxc::Symbol::OpenWith, 34.0)?;
+        let ext_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+            let _ = open_uri(&uri);
+            Ok(())
+        });
+        ext_btn.Click(&ext_handler)?;
+        right_row.Children()?.Append(&ext_btn)?;
+    }
+
+    let fs_btn = player_circle_button(mxc::Symbol::FullScreen, 34.0)?;
     let fs_handler = mux::RoutedEventHandler::new(move |_s, _a| {
         UI.with(|ui| {
             if let Some(handles) = ui.borrow().as_ref() {
@@ -2430,23 +2631,108 @@ fn build_player_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
         Ok(())
     });
     fs_btn.Click(&fs_handler)?;
-    controls.Children()?.Append(&fs_btn)?;
+    right_row.Children()?.Append(&fs_btn)?;
+    controls_grid.Children()?.Append(&right_row)?;
 
-    if let Some(uri) = launch_uri {
-        let ext_btn = mxc::Button::new()?;
-        ext_btn.SetContent(&text_content("Open External")?)?;
-        let ext_handler = mux::RoutedEventHandler::new(move |_s, _a| {
-            let _ = open_uri(&uri);
-            Ok(())
+    transport_stack.Children()?.Append(&controls_grid)?;
+    transport_card.SetChild(&transport_stack)?;
+    root.Children()?.Append(&transport_card)?;
+
+    // Start live 500ms playback progress poller (stops automatically when leaving View::Player).
+    let poller_alive = Arc::new(AtomicBool::new(true));
+    let alive_flag = Arc::clone(&poller_alive);
+    PLAYER_UI.with(|slot| {
+        *slot.borrow_mut() = Some(PlayerUiHandles {
+            seek_slider,
+            elapsed_tb,
+            duration_tb,
+            play_pause_btn,
+            syncing_seek: false,
+            last_playing: Some(true),
+            poller_alive,
         });
-        ext_btn.Click(&ext_handler)?;
-        controls.Children()?.Append(&ext_btn)?;
-    }
+    });
 
-    bottom_bar.Children()?.Append(&controls)?;
-    root.Children()?.Append(&bottom_bar)?;
+    std::thread::spawn(move || {
+        while alive_flag.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            if !alive_flag.load(Ordering::Relaxed) {
+                break;
+            }
+            let _ = dispatcher_queue.TryEnqueue(&DispatcherQueueHandler::new(move || {
+                tick_player_ui();
+                Ok(())
+            }));
+        }
+    });
 
     Ok(root.cast()?)
+}
+
+fn tick_player_ui() {
+    let Some((pos, dur, is_playing)) = player::playback_progress() else {
+        return;
+    };
+    PLAYER_UI.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(ui) = guard.as_mut() else {
+            return;
+        };
+        ui.syncing_seek = true;
+        if dur > 1.0 {
+            let _ = ui.seek_slider.SetMaximum(dur);
+            let _ = ui.seek_slider.SetValue(pos.min(dur));
+            let _ = ui.duration_tb.SetText(&h(&format_duration(dur)));
+        }
+        let _ = ui.elapsed_tb.SetText(&h(&format_duration(pos)));
+        ui.syncing_seek = false;
+
+        if ui.last_playing != Some(is_playing) {
+            ui.last_playing = Some(is_playing);
+            let sym = if is_playing {
+                mxc::Symbol::Pause
+            } else {
+                mxc::Symbol::Play
+            };
+            if let Ok(icon) = mxc::SymbolIcon::CreateInstanceWithSymbol(sym) {
+                let _ = ui.play_pause_btn.SetContent(&icon);
+            }
+        }
+    });
+}
+
+fn format_duration(seconds: f64) -> String {
+    let total = seconds.max(0.0).floor() as u64;
+    let hours = total / 3600;
+    let mins = (total % 3600) / 60;
+    let secs = total % 60;
+    if hours > 0 {
+        format!("{hours}:{mins:02}:{secs:02}")
+    } else {
+        format!("{mins}:{secs:02}")
+    }
+}
+
+fn player_circle_button(symbol: mxc::Symbol, size: f64) -> Result<mxc::Button> {
+    let btn = mxc::Button::new()?;
+    btn.SetWidth(size)?;
+    btn.SetHeight(size)?;
+    btn.SetPadding(mux::Thickness {
+        Left: 0.0,
+        Top: 0.0,
+        Right: 0.0,
+        Bottom: 0.0,
+    })?;
+    btn.SetCornerRadius(corner_radius(size * 0.5))?;
+    btn.SetBackground(&solid_brush(SURFACE_PLAYER_BTN)?)?;
+    btn.SetBorderThickness(mux::Thickness {
+        Left: 0.0,
+        Top: 0.0,
+        Right: 0.0,
+        Bottom: 0.0,
+    })?;
+    btn.SetContent(&mxc::SymbolIcon::CreateInstanceWithSymbol(symbol)?)?;
+    Ok(btn)
 }
 
 fn trigger_stream_playback(stream: &Stream, streaming_server_url: &str, store: &Arc<AppStore>) {
@@ -2500,26 +2786,21 @@ fn build_stream_button(
     let can_embed = stream
         .embedded_playback_url(Some(streaming_server_url))
         .is_some();
-    let badge = if stream.url.is_some() {
-        "DIRECTX 12"
+    let heading = if stream.url.is_some() {
+        stream.display_title()
     } else if stream.info_hash.is_some() && can_embed {
-        "DIRECTX 12 / SERVER"
+        format!("[LOCAL SERVER]  {}", stream.display_title())
     } else if stream.info_hash.is_some() {
-        "MAGNET"
+        format!("[MAGNET]  {}", stream.display_title())
     } else if stream.yt_id.is_some() {
-        "YOUTUBE"
+        format!("[YOUTUBE]  {}", stream.display_title())
     } else if stream.external_url.is_some() {
-        "EXTERNAL"
+        format!("[EXTERNAL]  {}", stream.display_title())
     } else {
-        "STREAM"
+        stream.display_title()
     };
 
-    let name = styled_text(
-        &format!("[{badge}]  {}", stream.display_title()),
-        14.0,
-        TEXT_PRIMARY,
-        Some(FONT_SEMIBOLD),
-    )?;
+    let name = styled_text(&heading, 14.0, TEXT_PRIMARY, Some(FONT_SEMIBOLD))?;
     sp.Children()?.Append(&name)?;
 
     let detail = styled_text(&stream.display_subtitle(), 12.0, TEXT_MUTED, None)?;
@@ -2672,15 +2953,15 @@ fn build_settings_page(
     mica_card.SetChild(&mica_stack)?;
     panel.Children()?.Append(&mica_card)?;
 
-    // 3. Player & DirectX 12 Streaming Server
+    // 3. Player & Streaming Server
     let player_card = surface_card()?;
     let player_stack = mxc::StackPanel::new()?;
     player_stack.SetSpacing(10.0)?;
     player_stack
         .Children()?
-        .Append(&section_title("Player  •  DirectX 12 & Streaming Server")?)?;
+        .Append(&section_title("Player  •  Playback & Streaming Server")?)?;
     player_stack.Children()?.Append(&muted_text(
-        "Video frames render natively through DirectX 12 (SwapChainPanel + Windows Media Foundation) with Windows 11 media flyout controls. Set a local Stremio streaming server URL to play torrent infoHash streams inline.",
+        "Hardware-accelerated Windows 11 playback with native media controls. Optionally set a local Stremio streaming server URL to play torrent streams inline.",
     )?)?;
 
     let server_box = mxc::TextBox::new()?;
