@@ -1,27 +1,122 @@
 use crate::addon::AddonTransport;
 use crate::catalog::Catalog;
 use crate::library::LibraryItem;
-use crate::meta::{MetaDetail, Stream};
+use crate::meta::{parse_stremio_protocol_uri, MetaDetail, Stream};
+use crate::storage::{default_state_path, load_state, save_state, AppPreferences, PersistedState};
 use crate::stremio_api::{StremioApiClient, StremioCredentials};
 use anyhow::Result;
 use parking_lot::RwLock;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::runtime::Handle;
+use tokio::task::JoinSet;
 use tracing::{error, info, warn};
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct AppState {
     pub loading: bool,
     pub status: String,
     pub error: Option<String>,
+    /// Incremented only when visible page content or active view changes (not pure status/loading ticks).
+    pub content_rev: u64,
     pub credentials: StremioCredentials,
+    pub preferences: AppPreferences,
     pub addons: Vec<AddonTransport>,
     pub catalogs: Vec<Catalog>,
+    pub discover_catalogs: Vec<Catalog>,
+    pub discover_type: String,
+    pub discover_genre: Option<String>,
+    pub search_catalogs: Vec<Catalog>,
     pub selected_meta: Option<MetaDetail>,
+    pub selected_season: Option<i32>,
+    pub selected_video_id: Option<String>,
     pub selected_streams: Vec<Stream>,
+    pub active_stream: Option<Stream>,
     pub library: Vec<LibraryItem>,
     pub search_query: String,
     pub active_view: View,
+    pub nav_history: Vec<View>,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self {
+            loading: false,
+            status: String::new(),
+            error: None,
+            content_rev: 1,
+            credentials: StremioCredentials::default(),
+            preferences: AppPreferences::default(),
+            addons: Vec::new(),
+            catalogs: Vec::new(),
+            discover_catalogs: Vec::new(),
+            discover_type: "movie".to_string(),
+            discover_genre: None,
+            search_catalogs: Vec::new(),
+            selected_meta: None,
+            selected_season: None,
+            selected_video_id: None,
+            selected_streams: Vec::new(),
+            active_stream: None,
+            library: Vec::new(),
+            search_query: String::new(),
+            active_view: View::Board,
+            nav_history: Vec::new(),
+        }
+    }
+}
+
+impl AppState {
+    pub fn can_go_back(&self) -> bool {
+        !self.nav_history.is_empty()
+    }
+
+    pub fn active_library_items(&self) -> Vec<&LibraryItem> {
+        self.library
+            .iter()
+            .filter(|item| item.is_active())
+            .collect()
+    }
+
+    pub fn is_in_library(&self, id: &str) -> bool {
+        self.library
+            .iter()
+            .any(|item| item.id == id && item.is_active())
+    }
+
+    pub fn available_discover_genres(&self) -> Vec<String> {
+        let mut genres = Vec::new();
+        for addon in &self.addons {
+            for cat in &addon.manifest.catalogs {
+                if cat.r#type != self.discover_type {
+                    continue;
+                }
+                for extra in &cat.extra {
+                    if extra.name == "genre" {
+                        for option in &extra.options {
+                            if !genres.iter().any(|existing| existing == option) {
+                                genres.push(option.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        genres
+    }
+
+    fn navigate_to(&mut self, next: View) {
+        if self.active_view != next {
+            let prev = self.active_view;
+            if self.nav_history.last().copied() != Some(prev) {
+                self.nav_history.push(prev);
+                if self.nav_history.len() > 24 {
+                    self.nav_history.remove(0);
+                }
+            }
+            self.active_view = next;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,13 +138,58 @@ impl Default for View {
 #[derive(Debug, Clone)]
 pub enum AppAction {
     Bootstrap,
-    Login { email: String, password: String },
+    Login {
+        email: String,
+        password: String,
+    },
+    Logout,
     LoadBoard,
-    Search { query: String },
-    OpenDetail { r#type: String, id: String },
-    LoadStreams { r#type: String, id: String },
-    AddAddon { manifest_url: String },
+    RefreshBoard,
+    LoadDiscover {
+        media_type: String,
+        genre: Option<String>,
+    },
+    LoadLibrary,
+    ToggleLibraryItem {
+        meta: MetaDetail,
+    },
+    Search {
+        query: String,
+    },
+    OpenDetail {
+        r#type: String,
+        id: String,
+    },
+    SelectSeason {
+        season: i32,
+    },
+    SelectEpisode {
+        r#type: String,
+        video_id: String,
+    },
+    LoadStreams {
+        r#type: String,
+        id: String,
+    },
+    SelectStream {
+        stream: Stream,
+    },
+    AddAddon {
+        manifest_url: String,
+    },
+    RemoveAddon {
+        addon_id: String,
+    },
+    HandleProtocolUri {
+        uri: String,
+    },
+    UpdatePreferences {
+        mica_alt: Option<bool>,
+        streaming_server_url: Option<String>,
+        window_size: Option<(i32, i32)>,
+    },
     SetView(View),
+    GoBack,
     ClearError,
 }
 
@@ -64,12 +204,21 @@ pub struct AppStore {
     listeners: RwLock<Vec<Box<dyn Fn(AppState) + Send + Sync>>>,
     runtime: Handle,
     action_lock: tokio::sync::Mutex<()>,
+    storage_path: PathBuf,
 }
 
 impl AppStore {
     pub fn new(runtime: Handle) -> Result<Arc<Self>> {
+        Self::with_storage_path(runtime, default_state_path())
+    }
+
+    pub fn with_storage_path(runtime: Handle, storage_path: PathBuf) -> Result<Arc<Self>> {
+        let initial_prefs = load_state(&storage_path)
+            .map(|s| s.preferences)
+            .unwrap_or_default();
         let state = RwLock::new(AppState {
             status: "Ready".to_string(),
+            preferences: initial_prefs,
             ..Default::default()
         });
         let api = StremioApiClient::new()?;
@@ -80,6 +229,7 @@ impl AppStore {
             listeners,
             runtime,
             action_lock: tokio::sync::Mutex::new(()),
+            storage_path,
         }))
     }
 
@@ -97,7 +247,7 @@ impl AppStore {
             let _guard = this.action_lock.lock().await;
             if let Err(e) = this.handle(action).await {
                 error!("action failed: {:#}", e);
-                this.update(|s| {
+                this.update_status(|s| {
                     s.loading = false;
                     s.error = Some(format!("{:#}", e));
                     s.status = "Error".to_string();
@@ -106,7 +256,22 @@ impl AppStore {
         });
     }
 
-    fn update<F: FnOnce(&mut AppState)>(&self, f: F) {
+    /// Updates visible state and bumps `content_rev` so the UI knows to re-render the active view.
+    fn update_content<F: FnOnce(&mut AppState)>(&self, f: F) {
+        let snapshot = {
+            let mut state = self.state.write();
+            f(&mut state);
+            state.content_rev = state.content_rev.wrapping_add(1);
+            state.clone()
+        };
+        let listeners = self.listeners.read();
+        for l in listeners.iter() {
+            l(snapshot.clone());
+        }
+    }
+
+    /// Updates chrome-only fields (`status`, `loading`, `error`, preferences) without forcing a full XAML tree rebuild.
+    fn update_status<F: FnOnce(&mut AppState)>(&self, f: F) {
         let snapshot = {
             let mut state = self.state.write();
             f(&mut state);
@@ -118,74 +283,236 @@ impl AppStore {
         }
     }
 
+    fn persist_current_state(&self) {
+        let persisted = {
+            let state = self.state.read();
+            PersistedState {
+                credentials: state.credentials.clone(),
+                addons: state.addons.clone(),
+                library: state.library.clone(),
+                preferences: state.preferences.clone(),
+            }
+        };
+        if let Err(err) = save_state(&self.storage_path, &persisted) {
+            warn!("failed to persist local state: {:#}", err);
+        }
+    }
+
     async fn handle(self: &Arc<Self>, action: AppAction) -> Result<()> {
         match action {
             AppAction::Bootstrap => self.bootstrap().await?,
             AppAction::Login { email, password } => self.login(email, password).await?,
+            AppAction::Logout => self.logout().await?,
             AppAction::LoadBoard => self.load_board().await?,
+            AppAction::RefreshBoard => {
+                self.api.clear_cache();
+                self.load_board().await?;
+            }
+            AppAction::LoadDiscover { media_type, genre } => {
+                self.load_discover(media_type, genre).await?
+            }
+            AppAction::LoadLibrary => self.load_library().await?,
+            AppAction::ToggleLibraryItem { meta } => self.toggle_library_item(meta).await?,
             AppAction::Search { query } => self.search(query).await?,
             AppAction::OpenDetail { r#type, id } => self.open_detail(r#type, id).await?,
+            AppAction::SelectSeason { season } => self.select_season(season).await?,
+            AppAction::SelectEpisode { r#type, video_id } => {
+                self.select_episode(r#type, video_id).await?
+            }
             AppAction::LoadStreams { r#type, id } => self.load_streams(r#type, id).await?,
+            AppAction::SelectStream { stream } => {
+                let label = stream.display_title();
+                self.update_content(|s| {
+                    s.active_stream = Some(stream);
+                    s.status = format!("Playing: {label}");
+                });
+            }
             AppAction::AddAddon { manifest_url } => self.add_addon(manifest_url).await?,
-            AppAction::SetView(view) => self.update(|s| s.active_view = view),
-            AppAction::ClearError => self.update(|s| s.error = None),
+            AppAction::RemoveAddon { addon_id } => self.remove_addon(addon_id).await?,
+            AppAction::HandleProtocolUri { uri } => {
+                if let Some(manifest_url) = parse_stremio_protocol_uri(&uri) {
+                    info!("Installing addon from protocol URI: {manifest_url}");
+                    self.add_addon(manifest_url).await?;
+                } else {
+                    warn!("Ignoring unsupported protocol URI: {uri}");
+                }
+            }
+            AppAction::UpdatePreferences {
+                mica_alt,
+                streaming_server_url,
+                window_size,
+            } => {
+                let mut ui_dirty = false;
+                self.update_status(|s| {
+                    if let Some(alt) = mica_alt {
+                        s.preferences.mica_alt = alt;
+                        ui_dirty = true;
+                    }
+                    if let Some(url) = streaming_server_url {
+                        s.preferences.streaming_server_url = url.trim().to_string();
+                        s.status = "Streaming server settings saved".to_string();
+                        ui_dirty = true;
+                    }
+                    if let Some((w, h)) = window_size {
+                        if w >= 640 && h >= 480 {
+                            s.preferences.window_width = w;
+                            s.preferences.window_height = h;
+                        }
+                    }
+                });
+                if ui_dirty {
+                    self.update_content(|_| {});
+                }
+                self.persist_current_state();
+            }
+            AppAction::SetView(view) => {
+                let changed = self.state.read().active_view != view;
+                if changed {
+                    self.update_content(|s| s.navigate_to(view));
+                }
+            }
+            AppAction::GoBack => {
+                let prev = self.state.read().nav_history.last().copied();
+                if let Some(target) = prev {
+                    self.update_content(|s| {
+                        s.nav_history.pop();
+                        s.active_view = target;
+                    });
+                }
+            }
+            AppAction::ClearError => self.update_status(|s| s.error = None),
         }
         Ok(())
     }
 
     async fn bootstrap(&self) -> Result<()> {
-        self.update(|s| {
+        self.update_status(|s| {
             s.loading = true;
-            s.status = "Loading addons...".to_string();
+            s.status = "Starting StremioRS...".to_string();
             s.error = None;
         });
-        let addon = self
-            .api
-            .fetch_addon(StremioApiClient::default_addon_url())
-            .await?;
-        let addons = vec![addon];
-        self.update(|s| {
-            s.addons = addons;
-            s.status = "Loading board...".to_string();
-        });
+
+        if let Some(saved) = load_state(&self.storage_path) {
+            self.update_content(|s| {
+                s.credentials = saved.credentials;
+                s.addons = saved.addons;
+                s.library = saved.library;
+                s.preferences = saved.preferences;
+            });
+        }
+
+        let creds = self.state.read().credentials.clone();
+        if creds.auth_key.is_some() {
+            let (addons_res, lib_res) = tokio::join!(
+                self.api.fetch_addon_collection(&creds),
+                self.api.fetch_library(&creds)
+            );
+            if let Ok(remote_addons) = addons_res {
+                self.update_content(|s| s.addons = remote_addons);
+            }
+            if let Ok(remote_library) = lib_res {
+                self.update_content(|s| s.library = remote_library);
+            }
+        }
+
+        if self.state.read().addons.is_empty() {
+            self.update_status(|s| s.status = "Loading Cinemeta catalog...".to_string());
+            let addon = self
+                .api
+                .fetch_addon(StremioApiClient::default_addon_url())
+                .await?;
+            self.update_content(|s| s.addons = vec![addon]);
+        }
+
+        self.persist_current_state();
         self.load_board().await?;
         Ok(())
     }
 
     async fn login(&self, email: String, password: String) -> Result<()> {
-        self.update(|s| {
+        self.update_status(|s| {
             s.loading = true;
             s.status = "Signing in...".to_string();
             s.error = None;
         });
         let creds = self.api.login(&email, &password).await?;
-        let addons = self.api.fetch_addon_collection(&creds).await?;
-        self.update(|s| {
+        let (addons_res, lib_res) = tokio::join!(
+            self.api.fetch_addon_collection(&creds),
+            self.api.fetch_library(&creds)
+        );
+        let addons = addons_res?;
+        let library = match lib_res {
+            Ok(items) => items,
+            Err(err) => {
+                warn!("library sync failed after login: {:#}", err);
+                self.state.read().library.clone()
+            }
+        };
+        self.api.clear_cache();
+        self.update_content(|s| {
             s.credentials = creds;
             s.addons = addons;
+            s.library = library;
             s.status = "Signed in".to_string();
         });
+        self.persist_current_state();
         self.load_board().await?;
+        Ok(())
+    }
+
+    async fn logout(&self) -> Result<()> {
+        self.update_status(|s| {
+            s.loading = true;
+            s.status = "Signing out...".to_string();
+            s.error = None;
+        });
+        self.api.clear_cache();
+        self.update_content(|s| {
+            s.credentials = StremioCredentials::default();
+            s.status = "Signed out".to_string();
+            s.loading = false;
+        });
+        if self.state.read().addons.is_empty() {
+            if let Ok(addon) = self
+                .api
+                .fetch_addon(StremioApiClient::default_addon_url())
+                .await
+            {
+                self.update_content(|s| s.addons = vec![addon]);
+            }
+        }
+        self.persist_current_state();
         Ok(())
     }
 
     async fn load_board(&self) -> Result<()> {
         let addons = self.state.read().addons.clone();
         if addons.is_empty() {
-            self.update(|s| {
+            self.update_content(|s| {
                 s.loading = false;
+                s.navigate_to(View::Board);
                 s.status = "No addons installed".to_string();
             });
             return Ok(());
         }
-        self.update(|s| {
-            s.loading = true;
-            s.status = "Loading catalogs...".to_string();
-            s.error = None;
-            s.active_view = View::Board;
-        });
 
-        let mut catalogs = Vec::new();
+        let switched_view = self.state.read().active_view != View::Board;
+        if switched_view {
+            self.update_content(|s| {
+                s.loading = true;
+                s.status = "Loading catalogs...".to_string();
+                s.error = None;
+                s.navigate_to(View::Board);
+            });
+        } else {
+            self.update_status(|s| {
+                s.loading = true;
+                s.status = "Loading catalogs...".to_string();
+                s.error = None;
+            });
+        }
+
+        let mut targets = Vec::new();
         for addon in &addons {
             for cat in addon
                 .manifest
@@ -193,79 +520,246 @@ impl AppStore {
                 .iter()
                 .filter(|c| c.extra.iter().all(|e| !e.is_required))
             {
-                match self.api.fetch_catalog(addon, cat, &[]).await {
-                    Ok(catalog) => catalogs.push(catalog),
-                    Err(e) => {
-                        warn!(
-                            "catalog load failed for {}/{}: {:#}",
-                            addon.manifest.name, cat.id, e
-                        );
-                    }
-                }
-                if catalogs.len() >= 8 {
+                targets.push((addon.clone(), cat.clone()));
+                if targets.len() >= 8 {
                     break;
                 }
             }
-            if catalogs.len() >= 8 {
+            if targets.len() >= 8 {
                 break;
             }
         }
 
-        self.update(|s| {
+        let mut join_set = JoinSet::new();
+        for (idx, (addon, cat)) in targets.into_iter().enumerate() {
+            let api = self.api.clone();
+            join_set.spawn(async move {
+                let res = api.fetch_catalog(&addon, &cat, &[]).await;
+                (idx, addon.manifest.name, cat.id, res)
+            });
+        }
+
+        let mut ordered: Vec<(usize, Catalog)> = Vec::new();
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok((idx, addon_name, cat_id, res)) = joined {
+                match res {
+                    Ok(catalog) if !catalog.items.is_empty() => ordered.push((idx, catalog)),
+                    Ok(_) => {}
+                    Err(e) => warn!("catalog load failed for {addon_name}/{cat_id}: {:#}", e),
+                }
+            }
+        }
+        ordered.sort_by_key(|(idx, _)| *idx);
+        let catalogs: Vec<Catalog> = ordered.into_iter().map(|(_, c)| c).collect();
+
+        self.update_content(|s| {
             s.catalogs = catalogs;
             s.loading = false;
             s.status = "Board ready".to_string();
         });
-        info!("board loaded");
+        info!("board loaded concurrently");
+        Ok(())
+    }
+
+    async fn load_discover(&self, media_type: String, genre: Option<String>) -> Result<()> {
+        let cleaned_genre = genre
+            .map(|g| g.trim().to_string())
+            .filter(|g| !g.is_empty() && !g.eq_ignore_ascii_case("All"));
+        self.update_content(|s| {
+            s.loading = true;
+            s.navigate_to(View::Discover);
+            s.discover_type = media_type.clone();
+            s.discover_genre = cleaned_genre.clone();
+            s.status = match &cleaned_genre {
+                Some(g) => format!("Discovering {media_type} ({g})..."),
+                None => format!("Discovering {media_type}..."),
+            };
+            s.error = None;
+        });
+
+        let addons = self.state.read().addons.clone();
+        let mut targets = Vec::new();
+        for addon in &addons {
+            for cat in addon
+                .manifest
+                .catalogs
+                .iter()
+                .filter(|c| c.r#type == media_type)
+            {
+                let supports_genre = cat.extra.iter().any(|e| e.name == "genre");
+                let requires_other = cat
+                    .extra
+                    .iter()
+                    .any(|e| e.is_required && !(e.name == "genre" && cleaned_genre.is_some()));
+                if requires_other || (cleaned_genre.is_some() && !supports_genre) {
+                    continue;
+                }
+                targets.push((addon.clone(), cat.clone()));
+                if targets.len() >= 6 {
+                    break;
+                }
+            }
+            if targets.len() >= 6 {
+                break;
+            }
+        }
+
+        let mut join_set = JoinSet::new();
+        for (idx, (addon, cat)) in targets.into_iter().enumerate() {
+            let api = self.api.clone();
+            let genre_opt = cleaned_genre.clone();
+            join_set.spawn(async move {
+                let res = match genre_opt.as_deref() {
+                    Some(g) => api.fetch_catalog(&addon, &cat, &[("genre", g)]).await,
+                    None => api.fetch_catalog(&addon, &cat, &[]).await,
+                };
+                (idx, addon.manifest.name, cat.id, res)
+            });
+        }
+
+        let mut ordered: Vec<(usize, Catalog)> = Vec::new();
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok((idx, addon_name, cat_id, res)) = joined {
+                match res {
+                    Ok(catalog) if !catalog.items.is_empty() => ordered.push((idx, catalog)),
+                    Ok(_) => {}
+                    Err(e) => warn!("discover load failed for {addon_name}/{cat_id}: {:#}", e),
+                }
+            }
+        }
+        ordered.sort_by_key(|(idx, _)| *idx);
+        let catalogs: Vec<Catalog> = ordered.into_iter().map(|(_, c)| c).collect();
+
+        self.update_content(|s| {
+            s.discover_catalogs = catalogs;
+            s.loading = false;
+            s.status = if s.discover_catalogs.is_empty() {
+                "No discover items found".to_string()
+            } else {
+                "Discover ready".to_string()
+            };
+        });
+        Ok(())
+    }
+
+    async fn load_library(&self) -> Result<()> {
+        let creds = self.state.read().credentials.clone();
+        self.update_content(|s| {
+            s.navigate_to(View::Library);
+            s.error = None;
+        });
+
+        if creds.auth_key.is_some() {
+            self.update_status(|s| {
+                s.loading = true;
+                s.status = "Syncing library...".to_string();
+            });
+            let remote = self.api.fetch_library(&creds).await?;
+            self.update_content(|s| {
+                s.library = remote;
+                s.loading = false;
+                s.status = format!("Library synced ({} items)", s.active_library_items().len());
+            });
+            self.persist_current_state();
+        } else {
+            self.update_status(|s| {
+                s.loading = false;
+                s.status = format!("Local library ({} items)", s.active_library_items().len());
+            });
+        }
+        Ok(())
+    }
+
+    async fn toggle_library_item(&self, meta: MetaDetail) -> Result<()> {
+        let (updated_item, added, creds) = {
+            let mut state = self.state.write();
+            let creds = state.credentials.clone();
+            if let Some(existing) = state.library.iter_mut().find(|i| i.id == meta.id) {
+                existing.removed = !existing.removed;
+                existing.temp = false;
+                let now_added = !existing.removed;
+                (existing.clone(), now_added, creds)
+            } else {
+                let item = LibraryItem::from_meta(&meta);
+                state.library.insert(0, item.clone());
+                (item, true, creds)
+            }
+        };
+
+        self.update_content(|s| {
+            s.status = if added {
+                format!("Added \"{}\" to library", updated_item.name)
+            } else {
+                format!("Removed \"{}\" from library", updated_item.name)
+            };
+        });
+        self.persist_current_state();
+
+        if creds.auth_key.is_some() {
+            if let Err(err) = self.api.save_library_item(&creds, &updated_item).await {
+                warn!("failed to sync library change to Stremio API: {:#}", err);
+            }
+        }
         Ok(())
     }
 
     async fn search(&self, query: String) -> Result<()> {
         let q = query.trim().to_string();
-        self.update(|s| {
+        self.update_content(|s| {
             s.loading = true;
             s.status = format!("Searching for \"{}\"...", q);
             s.search_query = q.clone();
             s.error = None;
-            s.active_view = View::Search;
+            s.navigate_to(View::Search);
         });
         if q.is_empty() {
-            self.update(|s| {
-                s.catalogs.clear();
+            self.update_content(|s| {
+                s.search_catalogs.clear();
                 s.loading = false;
                 s.status = "Enter a search query".to_string();
             });
             return Ok(());
         }
+
         let addons = self.state.read().addons.clone();
-        let mut catalogs = Vec::new();
-        for addon in &addons {
-            for cat in addon.manifest.catalogs.iter() {
-                let supports_search = cat.extra.iter().any(|e| e.name == "search");
-                if !supports_search {
+        let mut join_set = JoinSet::new();
+        let mut idx = 0usize;
+        for addon in addons {
+            for cat in addon.manifest.catalogs.clone() {
+                if !cat.extra.iter().any(|e| e.name == "search") {
                     continue;
                 }
-                match self
-                    .api
-                    .fetch_catalog(addon, cat, &[("search", q.as_str())])
-                    .await
-                {
-                    Ok(catalog) => {
-                        if !catalog.items.is_empty() {
-                            catalogs.push(catalog);
-                        }
-                    }
-                    Err(e) => warn!(
-                        "search failed for {}/{}: {:#}",
-                        addon.manifest.name, cat.id, e
-                    ),
+                let api = self.api.clone();
+                let addon_clone = addon.clone();
+                let query_clone = q.clone();
+                let order = idx;
+                idx += 1;
+                join_set.spawn(async move {
+                    let res = api
+                        .fetch_catalog(&addon_clone, &cat, &[("search", query_clone.as_str())])
+                        .await;
+                    (order, addon_clone.manifest.name, cat.id, res)
+                });
+            }
+        }
+
+        let mut ordered: Vec<(usize, Catalog)> = Vec::new();
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok((order, addon_name, cat_id, res)) = joined {
+                match res {
+                    Ok(catalog) if !catalog.items.is_empty() => ordered.push((order, catalog)),
+                    Ok(_) => {}
+                    Err(e) => warn!("search failed for {addon_name}/{cat_id}: {:#}", e),
                 }
             }
         }
-        self.update(|s| {
-            s.catalogs = catalogs;
+        ordered.sort_by_key(|(order, _)| *order);
+        let catalogs: Vec<Catalog> = ordered.into_iter().map(|(_, c)| c).collect();
+
+        self.update_content(|s| {
+            s.search_catalogs = catalogs;
             s.loading = false;
-            s.status = if s.catalogs.is_empty() {
+            s.status = if s.search_catalogs.is_empty() {
                 "No results".to_string()
             } else {
                 "Search results".to_string()
@@ -275,12 +769,15 @@ impl AppStore {
     }
 
     async fn open_detail(&self, r#type: String, id: String) -> Result<()> {
-        self.update(|s| {
+        self.update_content(|s| {
             s.loading = true;
             s.status = "Loading details...".to_string();
             s.error = None;
             s.selected_streams.clear();
-            s.active_view = View::Detail;
+            s.active_stream = None;
+            s.selected_season = None;
+            s.selected_video_id = None;
+            s.navigate_to(View::Detail);
         });
         let addons = self.state.read().addons.clone();
         let mut meta: Option<MetaDetail> = None;
@@ -301,69 +798,281 @@ impl AppStore {
         }
         let meta =
             meta.ok_or_else(|| anyhow::anyhow!("No metadata found for {}/{}", r#type, id))?;
-        self.update(|s| {
+        let first_season = meta.seasons().first().copied();
+        let first_video_id = first_season
+            .and_then(|season| {
+                meta.episodes_for_season(season)
+                    .first()
+                    .map(|v| v.id.clone())
+            })
+            .or_else(|| meta.videos.first().map(|v| v.id.clone()));
+        let stream_target_id = first_video_id.clone().unwrap_or_else(|| meta.id.clone());
+        let stream_type = meta.r#type.clone().unwrap_or(r#type);
+
+        self.update_content(|s| {
             s.selected_meta = Some(meta);
+            s.selected_season = first_season;
+            s.selected_video_id = first_video_id;
             s.loading = false;
             s.status = "Details loaded".to_string();
         });
+
+        let _ = self.load_streams(stream_type, stream_target_id).await;
         Ok(())
     }
 
+    async fn select_season(&self, season: i32) -> Result<()> {
+        let next_episode = {
+            let state = self.state.read();
+            state.selected_meta.as_ref().and_then(|meta| {
+                let media_type = meta.r#type.clone().unwrap_or_else(|| "series".to_string());
+                meta.episodes_for_season(season)
+                    .first()
+                    .map(|v| (media_type, v.id.clone()))
+            })
+        };
+
+        self.update_content(|s| {
+            s.selected_season = Some(season);
+            s.selected_streams.clear();
+            s.active_stream = None;
+            s.selected_video_id = next_episode.as_ref().map(|(_, id)| id.clone());
+        });
+
+        if let Some((media_type, video_id)) = next_episode {
+            let _ = self.load_streams(media_type, video_id).await;
+        }
+        Ok(())
+    }
+
+    async fn select_episode(&self, r#type: String, video_id: String) -> Result<()> {
+        self.update_content(|s| {
+            s.selected_video_id = Some(video_id.clone());
+            s.selected_streams.clear();
+            s.active_stream = None;
+        });
+        self.load_streams(r#type, video_id).await
+    }
+
     async fn load_streams(&self, r#type: String, id: String) -> Result<()> {
-        self.update(|s| {
+        self.update_status(|s| {
             s.loading = true;
             s.status = "Loading streams...".to_string();
             s.error = None;
         });
         let addons = self.state.read().addons.clone();
-        let mut streams = Vec::new();
-        for addon in &addons {
+        let mut join_set = JoinSet::new();
+        let mut order = 0usize;
+        for addon in addons {
             if !self
                 .api
-                .addon_supports(addon, "stream", Some(r#type.as_str()), Some(id.as_str()))
+                .addon_supports(&addon, "stream", Some(r#type.as_str()), Some(id.as_str()))
             {
                 continue;
             }
-            match self.api.fetch_streams(addon, &r#type, &id).await {
-                Ok(mut s) => {
-                    // annotate stream names with addon when missing
-                    for st in &mut s {
-                        if st.name.is_none() {
-                            st.name = Some(addon.manifest.name.clone());
+            let api = self.api.clone();
+            let media_type = r#type.clone();
+            let target_id = id.clone();
+            let idx = order;
+            order += 1;
+            join_set.spawn(async move {
+                let res = api.fetch_streams(&addon, &media_type, &target_id).await;
+                (idx, addon.manifest.name, res)
+            });
+        }
+
+        let mut ordered: Vec<(usize, Vec<Stream>)> = Vec::new();
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok((idx, addon_name, res)) = joined {
+                match res {
+                    Ok(mut streams) => {
+                        for st in &mut streams {
+                            if st.name.is_none() {
+                                st.name = Some(addon_name.clone());
+                            }
                         }
+                        ordered.push((idx, streams));
                     }
-                    streams.extend(s);
+                    Err(e) => warn!("stream fetch failed on {addon_name}: {:#}", e),
                 }
-                Err(e) => warn!("stream fetch failed on {}: {:#}", addon.manifest.name, e),
             }
         }
-        self.update(|s| {
+        ordered.sort_by_key(|(idx, _)| *idx);
+        let streams: Vec<Stream> = ordered.into_iter().flat_map(|(_, s)| s).collect();
+
+        self.update_content(|s| {
             s.selected_streams = streams;
             s.loading = false;
             s.status = if s.selected_streams.is_empty() {
                 "No streams found. Install a stream addon.".to_string()
             } else {
-                "Streams loaded".to_string()
+                format!("{} streams ready", s.selected_streams.len())
             };
         });
         Ok(())
     }
 
     async fn add_addon(&self, manifest_url: String) -> Result<()> {
-        self.update(|s| {
+        self.update_status(|s| {
             s.loading = true;
             s.status = "Installing addon...".to_string();
             s.error = None;
         });
         let addon = self.api.fetch_addon(manifest_url.trim()).await?;
-        self.update(|s| {
-            if !s.addons.iter().any(|a| a.manifest.id == addon.manifest.id) {
+        self.api.clear_cache();
+        self.update_content(|s| {
+            if let Some(existing) = s
+                .addons
+                .iter_mut()
+                .find(|a| a.manifest.id == addon.manifest.id)
+            {
+                *existing = addon;
+            } else {
                 s.addons.push(addon);
             }
             s.loading = false;
             s.status = "Addon installed".to_string();
         });
+        self.persist_current_state();
         self.load_board().await?;
         Ok(())
+    }
+
+    async fn remove_addon(&self, addon_id: String) -> Result<()> {
+        self.api.clear_cache();
+        self.update_content(|s| {
+            s.addons.retain(|a| a.manifest.id != addon_id);
+            s.status = "Addon removed".to_string();
+        });
+        self.persist_current_state();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::addon::{AddonCatalog, AddonCatalogExtra, AddonManifest};
+
+    #[tokio::test]
+    async fn toggle_library_item_persists_and_toggles() {
+        let dir =
+            std::env::temp_dir().join(format!("stremio-rs-store-test-{}", std::process::id()));
+        let path = dir.join("state.json");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let store = AppStore::with_storage_path(tokio::runtime::Handle::current(), path.clone())
+            .expect("store should initialize");
+        let meta = MetaDetail {
+            id: "tt0133093".to_string(),
+            r#type: Some("movie".to_string()),
+            name: "The Matrix".to_string(),
+            poster: None,
+            background: None,
+            logo: None,
+            description: None,
+            release_info: Some("1999".to_string()),
+            imdb_rating: Some("8.7".to_string()),
+            runtime: None,
+            genres: vec!["Sci-Fi".to_string()],
+            trailers: vec![],
+            videos: vec![],
+        };
+
+        store.toggle_library_item(meta.clone()).await.unwrap();
+        assert!(store.snapshot().is_in_library("tt0133093"));
+        assert_eq!(store.snapshot().active_library_items().len(), 1);
+
+        let saved = load_state(&path).expect("state file should be written");
+        assert_eq!(saved.library.len(), 1);
+        assert!(!saved.library[0].removed);
+
+        store.toggle_library_item(meta).await.unwrap();
+        assert!(!store.snapshot().is_in_library("tt0133093"));
+        assert_eq!(store.snapshot().active_library_items().len(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn navigation_history_and_content_rev_behave_efficiently() {
+        let dir = std::env::temp_dir().join(format!("stremio-rs-nav-test-{}", std::process::id()));
+        let path = dir.join("state.json");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let store = AppStore::with_storage_path(tokio::runtime::Handle::current(), path)
+            .expect("store should initialize");
+        let rev0 = store.snapshot().content_rev;
+        assert!(!store.snapshot().can_go_back());
+
+        // Status-only updates must NOT bump content_rev (prevents full XAML rebuilds).
+        store.update_status(|s| s.status = "Working...".to_string());
+        assert_eq!(store.snapshot().content_rev, rev0);
+
+        // View navigation bumps content_rev and records history.
+        store
+            .handle(AppAction::SetView(View::Discover))
+            .await
+            .unwrap();
+        let snap1 = store.snapshot();
+        assert_eq!(snap1.active_view, View::Discover);
+        assert!(snap1.can_go_back());
+        assert!(snap1.content_rev > rev0);
+
+        store.handle(AppAction::GoBack).await.unwrap();
+        let snap2 = store.snapshot();
+        assert_eq!(snap2.active_view, View::Board);
+        assert!(!snap2.can_go_back());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn available_discover_genres_deduplicates_options() {
+        let state = AppState {
+            discover_type: "movie".to_string(),
+            addons: vec![AddonTransport::new(
+                "https://v3-cinemeta.strem.io/manifest.json",
+                AddonManifest {
+                    id: "com.linvo.cinemeta".to_string(),
+                    name: "Cinemeta".to_string(),
+                    version: "3.0.0".to_string(),
+                    description: None,
+                    logo: None,
+                    background: None,
+                    types: vec!["movie".to_string()],
+                    catalogs: vec![
+                        AddonCatalog {
+                            r#type: "movie".to_string(),
+                            id: "top".to_string(),
+                            name: Some("Popular".to_string()),
+                            extra: vec![AddonCatalogExtra {
+                                name: "genre".to_string(),
+                                is_required: false,
+                                options: vec!["Action".to_string(), "Sci-Fi".to_string()],
+                            }],
+                        },
+                        AddonCatalog {
+                            r#type: "movie".to_string(),
+                            id: "imdbRating".to_string(),
+                            name: Some("Featured".to_string()),
+                            extra: vec![AddonCatalogExtra {
+                                name: "genre".to_string(),
+                                is_required: false,
+                                options: vec!["Sci-Fi".to_string(), "Drama".to_string()],
+                            }],
+                        },
+                    ],
+                    resources: vec![],
+                    id_prefixes: None,
+                },
+            )],
+            ..Default::default()
+        };
+
+        assert_eq!(
+            state.available_discover_genres(),
+            vec!["Action", "Sci-Fi", "Drama"]
+        );
     }
 }

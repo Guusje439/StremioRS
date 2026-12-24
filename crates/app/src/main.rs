@@ -1,19 +1,24 @@
 #![windows_subsystem = "windows"]
 
 mod dx12;
+mod mica;
+mod player;
 mod ui;
 
 use anyhow::Result;
 use stremio_core_rs::{AppAction, AppStore};
 use tracing_subscriber::EnvFilter;
-use windows::core::{Error, HRESULT, PCWSTR};
-use windows::Win32::Foundation::HINSTANCE;
+use windows::core::{Error, HRESULT, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HINSTANCE};
 use windows::Win32::Storage::Packaging::Appx::{
-    PACKAGE_VERSION, PACKAGE_VERSION_0, PACKAGE_VERSION_0_0,
+    GetCurrentPackageFullName, PACKAGE_VERSION, PACKAGE_VERSION_0, PACKAGE_VERSION_0_0,
 };
 use windows::Win32::System::LibraryLoader::{FreeLibrary, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_SINGLETHREADED};
+use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 use windows_app::Microsoft::UI::Xaml::{Application, ApplicationInitializationCallback};
+
+const APP_USER_MODEL_ID: &str = "Guusje439.StremioRS";
 
 fn init_tracing() {
     let _ = tracing_subscriber::fmt()
@@ -23,8 +28,19 @@ fn init_tracing() {
         .try_init();
 }
 
+fn set_app_user_model_id() {
+    let wide: Vec<u16> = APP_USER_MODEL_ID
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let _ = SetCurrentProcessExplicitAppUserModelID(PCWSTR(wide.as_ptr()));
+    }
+}
+
 fn main() {
     init_tracing();
+    set_app_user_model_id();
     if let Err(e) = run() {
         tracing::error!("fatal: {:#}", e);
     }
@@ -38,8 +54,21 @@ struct Bootstrap {
     shutdown: BootstrapShutdown,
 }
 
+fn is_packaged_process() -> bool {
+    let mut length = 0u32;
+    let status = unsafe { GetCurrentPackageFullName(&mut length, PWSTR::default()) };
+    status == ERROR_SUCCESS || status == ERROR_INSUFFICIENT_BUFFER
+}
+
 impl Bootstrap {
-    fn initialize() -> windows::core::Result<Self> {
+    /// Initializes Windows App Runtime dynamic dependencies only when running unpackaged.
+    /// MSIX-packaged processes already resolve Windows App Runtime 1.8 via AppxManifest.xml.
+    fn initialize_if_unpackaged() -> windows::core::Result<Option<Self>> {
+        if is_packaged_process() {
+            tracing::info!("Running as packaged MSIX StremioRS; skipping unpackaged bootstrap");
+            return Ok(None);
+        }
+
         unsafe {
             let module = LoadLibraryW("Microsoft.WindowsAppRuntime.Bootstrap.dll")?;
             let initialize = match GetProcAddress(module, "MddBootstrapInitialize2") {
@@ -76,7 +105,7 @@ impl Bootstrap {
                 let _ = FreeLibrary(module);
                 return Err(error);
             }
-            Ok(Self { module, shutdown })
+            Ok(Some(Self { module, shutdown }))
         }
     }
 
@@ -92,9 +121,10 @@ fn runtime_handle() -> Result<tokio::runtime::Handle> {
     let (sender, receiver) =
         std::sync::mpsc::channel::<std::result::Result<tokio::runtime::Handle, String>>();
     std::thread::Builder::new()
-        .name("stremio-runtime".to_string())
+        .name("stremio-rs-runtime".to_string())
         .spawn(move || {
             let runtime = match tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
                 .enable_all()
                 .build()
             {
@@ -122,17 +152,27 @@ fn run() -> Result<()> {
     let store = AppStore::new(runtime)?;
     store.dispatch(AppAction::Bootstrap);
 
+    // Handle `stremio://` protocol activation links passed on startup.
+    for arg in std::env::args().skip(1) {
+        if arg.to_ascii_lowercase().starts_with("stremio://") {
+            store.dispatch(AppAction::HandleProtocolUri { uri: arg });
+        }
+    }
+
     unsafe {
         RoInitialize(RO_INIT_SINGLETHREADED)?;
     }
-    let bootstrap = Bootstrap::initialize()?;
+    let bootstrap = Bootstrap::initialize_if_unpackaged()?;
     let app_store = store.clone();
     let result = Application::Start(ApplicationInitializationCallback::new(move |_| {
         let app = ui::App::new(app_store.clone())?;
         let _ = Application::compose(app)?;
         Ok(())
     }));
-    bootstrap.uninitialize();
+    player::shutdown();
+    if let Some(bootstrap) = bootstrap {
+        bootstrap.uninitialize();
+    }
     result?;
     Ok(())
 }

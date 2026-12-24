@@ -1,14 +1,28 @@
 use crate::addon::{AddonCatalog, AddonManifest, AddonResource, AddonTransport};
 use crate::catalog::{Catalog, CatalogItem};
+use crate::library::LibraryItem;
 use crate::meta::{MetaDetail, Stream};
 use anyhow::{anyhow, Context, Result};
+use parking_lot::RwLock;
 use reqwest::Client;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use url::Url;
 
 const DEFAULT_ADDON: &str = "https://v3-cinemeta.strem.io/manifest.json";
+const MAX_CACHE_ENTRIES: usize = 128;
+const CATALOG_CACHE_TTL: Duration = Duration::from_secs(120);
+const META_CACHE_TTL: Duration = Duration::from_secs(300);
+
+#[derive(Debug, Clone)]
+struct CacheEntry<T> {
+    value: T,
+    expires_at: Instant,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct StremioCredentials {
@@ -20,6 +34,8 @@ pub struct StremioCredentials {
 pub struct StremioApiClient {
     http: Client,
     base_url: String,
+    catalog_cache: Arc<RwLock<HashMap<String, CacheEntry<Catalog>>>>,
+    meta_cache: Arc<RwLock<HashMap<String, CacheEntry<MetaDetail>>>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -52,7 +68,7 @@ struct LoginResponse {
     #[serde(default)]
     result: Option<LoginResult>,
     #[serde(default)]
-    error: Option<String>,
+    error: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -84,7 +100,7 @@ struct AddonCollectionResponse {
     #[serde(default)]
     result: Option<AddonCollectionResult>,
     #[serde(default)]
-    error: Option<String>,
+    error: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -95,21 +111,73 @@ struct AddonCollectionResult {
 
 #[derive(Debug, Deserialize)]
 struct AddonCollectionItem {
+    #[serde(rename = "transportUrl", alias = "transport_url")]
     transport_url: String,
     manifest: AddonManifest,
+}
+
+#[derive(Debug, Serialize)]
+struct DatastoreGetRequest<'a> {
+    #[serde(rename = "authKey")]
+    auth_key: &'a str,
+    collection: &'a str,
+    all: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct DatastoreGetResponse {
+    #[serde(default)]
+    result: Option<Vec<LibraryItem>>,
+    #[serde(default)]
+    error: Option<Value>,
+}
+
+#[derive(Debug, Serialize)]
+struct DatastorePutRequest<'a> {
+    #[serde(rename = "authKey")]
+    auth_key: &'a str,
+    collection: &'a str,
+    changes: Vec<&'a LibraryItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DatastorePutResponse {
+    #[serde(default)]
+    error: Option<Value>,
+}
+
+fn format_api_error(error: &Value) -> String {
+    if let Some(msg) = error.as_str() {
+        return msg.to_string();
+    }
+    if let Some(msg) = error.get("message").and_then(|m| m.as_str()) {
+        return msg.to_string();
+    }
+    error.to_string()
 }
 
 impl StremioApiClient {
     pub fn new() -> Result<Self> {
         let http = Client::builder()
-            .user_agent("StremioRS/0.1")
+            .user_agent("StremioRS/0.1 (Windows NT 10.0; Win64; x64)")
+            .connect_timeout(Duration::from_secs(8))
             .timeout(Duration::from_secs(20))
+            .pool_max_idle_per_host(8)
+            .pool_idle_timeout(Duration::from_secs(60))
+            .tcp_nodelay(true)
             .build()
             .context("failed to build HTTP client")?;
         Ok(Self {
             http,
             base_url: "https://api.strem.io".to_string(),
+            catalog_cache: Arc::new(RwLock::new(HashMap::new())),
+            meta_cache: Arc::new(RwLock::new(HashMap::new())),
         })
+    }
+
+    pub fn clear_cache(&self) {
+        self.catalog_cache.write().clear();
+        self.meta_cache.write().clear();
     }
 
     pub fn default_addon_url() -> &'static str {
@@ -132,7 +200,7 @@ impl StremioApiClient {
             .json()
             .await?;
         if let Some(err) = resp.error {
-            return Err(anyhow!(err));
+            return Err(anyhow!(format_api_error(&err)));
         }
         let result = resp.result.ok_or_else(|| anyhow!("missing login result"))?;
         Ok(StremioCredentials {
@@ -166,7 +234,7 @@ impl StremioApiClient {
             .json()
             .await?;
         if let Some(err) = resp.error {
-            return Err(anyhow!(err));
+            return Err(anyhow!(format_api_error(&err)));
         }
         let addons = resp
             .result
@@ -180,6 +248,58 @@ impl StremioApiClient {
         } else {
             Ok(addons)
         }
+    }
+
+    pub async fn fetch_library(&self, creds: &StremioCredentials) -> Result<Vec<LibraryItem>> {
+        let Some(auth_key) = creds.auth_key.as_deref() else {
+            return Ok(Vec::new());
+        };
+        let body = DatastoreGetRequest {
+            auth_key,
+            collection: "libraryItem",
+            all: true,
+        };
+        let resp: DatastoreGetResponse = self
+            .http
+            .post(format!("{}/api/datastoreGet", self.base_url))
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        if let Some(err) = resp.error {
+            return Err(anyhow!(format_api_error(&err)));
+        }
+        Ok(resp.result.unwrap_or_default())
+    }
+
+    pub async fn save_library_item(
+        &self,
+        creds: &StremioCredentials,
+        item: &LibraryItem,
+    ) -> Result<()> {
+        let Some(auth_key) = creds.auth_key.as_deref() else {
+            return Ok(());
+        };
+        let body = DatastorePutRequest {
+            auth_key,
+            collection: "libraryItem",
+            changes: vec![item],
+        };
+        let resp: DatastorePutResponse = self
+            .http
+            .post(format!("{}/api/datastorePut", self.base_url))
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        if let Some(err) = resp.error {
+            return Err(anyhow!(format_api_error(&err)));
+        }
+        Ok(())
     }
 
     pub async fn fetch_addon(&self, manifest_url: &str) -> Result<AddonTransport> {
@@ -212,15 +332,38 @@ impl StremioApiClient {
             }
         }
         let url = join_base(&base, &path)?;
+        if let Some(entry) = self.catalog_cache.read().get(&url) {
+            if entry.expires_at > Instant::now() {
+                return Ok(entry.value.clone());
+            }
+        }
         let resp: CatalogResponse = self.get_json(&url).await?;
-        Ok(Catalog {
+        let result = Catalog {
             addon_name: addon.manifest.name.clone(),
             addon_id: addon.manifest.id.clone(),
             catalog_id: catalog.id.clone(),
             catalog_name: catalog.name.clone().unwrap_or_else(|| catalog.id.clone()),
             r#type: catalog.r#type.clone(),
             items: resp.metas,
-        })
+        };
+        {
+            let mut cache = self.catalog_cache.write();
+            if cache.len() >= MAX_CACHE_ENTRIES {
+                let now = Instant::now();
+                cache.retain(|_, v| v.expires_at > now);
+                if cache.len() >= MAX_CACHE_ENTRIES {
+                    cache.clear();
+                }
+            }
+            cache.insert(
+                url,
+                CacheEntry {
+                    value: result.clone(),
+                    expires_at: Instant::now() + CATALOG_CACHE_TTL,
+                },
+            );
+        }
+        Ok(result)
     }
 
     pub async fn fetch_meta(
@@ -231,7 +374,29 @@ impl StremioApiClient {
     ) -> Result<MetaDetail> {
         let base = addon_base_url(&addon.manifest_url)?;
         let url = join_base(&base, &format!("meta/{}/{}.json", r#type, urlencoding(id)))?;
+        if let Some(entry) = self.meta_cache.read().get(&url) {
+            if entry.expires_at > Instant::now() {
+                return Ok(entry.value.clone());
+            }
+        }
         let resp: MetaResponse = self.get_json(&url).await?;
+        {
+            let mut cache = self.meta_cache.write();
+            if cache.len() >= MAX_CACHE_ENTRIES {
+                let now = Instant::now();
+                cache.retain(|_, v| v.expires_at > now);
+                if cache.len() >= MAX_CACHE_ENTRIES {
+                    cache.clear();
+                }
+            }
+            cache.insert(
+                url,
+                CacheEntry {
+                    value: resp.meta.clone(),
+                    expires_at: Instant::now() + META_CACHE_TTL,
+                },
+            );
+        }
         Ok(resp.meta)
     }
 
@@ -343,4 +508,118 @@ fn urlencoding(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addon_base_url_strips_manifest_filename() {
+        let base = addon_base_url("https://v3-cinemeta.strem.io/manifest.json").unwrap();
+        assert_eq!(base.as_str(), "https://v3-cinemeta.strem.io/");
+
+        let nested =
+            addon_base_url("https://addon.example.com/custom/config/manifest.json?foo=1").unwrap();
+        assert_eq!(nested.as_str(), "https://addon.example.com/custom/config/");
+    }
+
+    #[test]
+    fn urlencoding_encodes_spaces_and_colons() {
+        assert_eq!(urlencoding("tt0944947:1:1"), "tt0944947%3A1%3A1");
+        assert_eq!(urlencoding("the matrix"), "the%20matrix");
+    }
+
+    #[test]
+    fn addon_collection_deserializes_camel_case_transport_url() {
+        let json = r#"{
+            "result": {
+                "addons": [{
+                    "transportUrl": "https://v3-cinemeta.strem.io/manifest.json",
+                    "manifest": {
+                        "id": "com.linvo.cinemeta",
+                        "name": "Cinemeta",
+                        "version": "3.0.1"
+                    }
+                }]
+            }
+        }"#;
+        let parsed: AddonCollectionResponse = serde_json::from_str(json).unwrap();
+        let addons = parsed.result.unwrap().addons;
+        assert_eq!(addons.len(), 1);
+        assert_eq!(
+            addons[0].transport_url,
+            "https://v3-cinemeta.strem.io/manifest.json"
+        );
+    }
+
+    #[test]
+    fn api_error_handles_object_and_string() {
+        let obj: LoginResponse =
+            serde_json::from_str(r#"{"error":{"message":"Invalid credentials","code":1}}"#)
+                .unwrap();
+        assert_eq!(
+            format_api_error(obj.error.as_ref().unwrap()),
+            "Invalid credentials"
+        );
+
+        let text: LoginResponse = serde_json::from_str(r#"{"error":"Rate limited"}"#).unwrap();
+        assert_eq!(
+            format_api_error(text.error.as_ref().unwrap()),
+            "Rate limited"
+        );
+    }
+
+    #[test]
+    fn datastore_get_deserializes_library_items_with_underscore_id() {
+        let json = r#"{
+            "result": [{
+                "_id": "tt0133093",
+                "type": "movie",
+                "name": "The Matrix",
+                "removed": false,
+                "state": {
+                    "timeOffset": 1800,
+                    "duration": 7200
+                }
+            }]
+        }"#;
+        let parsed: DatastoreGetResponse = serde_json::from_str(json).unwrap();
+        let items = parsed.result.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "tt0133093");
+        assert_eq!(items[0].progress_fraction(), Some(0.25));
+    }
+
+    #[test]
+    fn addon_supports_respects_resource_type_and_prefix() {
+        let client = StremioApiClient::new().unwrap();
+        let addon = AddonTransport::new(
+            "https://example.com/manifest.json",
+            AddonManifest {
+                id: "test.addon".to_string(),
+                name: "Test".to_string(),
+                version: "1.0.0".to_string(),
+                description: None,
+                logo: None,
+                background: None,
+                types: vec!["movie".to_string(), "series".to_string()],
+                catalogs: vec![],
+                resources: vec![
+                    AddonResource::Name("meta".to_string()),
+                    AddonResource::Full {
+                        name: "stream".to_string(),
+                        types: vec!["movie".to_string()],
+                        id_prefixes: Some(vec!["tt".to_string()]),
+                    },
+                ],
+                id_prefixes: None,
+            },
+        );
+
+        assert!(client.addon_supports(&addon, "meta", Some("series"), Some("tt123")));
+        assert!(client.addon_supports(&addon, "stream", Some("movie"), Some("tt123")));
+        assert!(!client.addon_supports(&addon, "stream", Some("series"), Some("tt123")));
+        assert!(!client.addon_supports(&addon, "stream", Some("movie"), Some("kitsu:1")));
+    }
 }

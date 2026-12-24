@@ -1,0 +1,281 @@
+use crate::dx12::Dx12SwapChain;
+use std::cell::RefCell;
+use windows::core::{IInspectable, IUnknown, Interface, Result, HSTRING};
+use windows::Foundation::{TimeSpan, TypedEventHandler, Uri};
+use windows::Graphics::DirectX::Direct3D11::IDirect3DSurface;
+use windows::Media::Core::MediaSource;
+use windows::Media::MediaPlaybackType;
+use windows::Media::Playback::{MediaPlaybackState, MediaPlayer};
+use windows::Storage::Streams::RandomAccessStreamReference;
+use windows::Win32::Foundation::BOOL;
+use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+use windows::Win32::Graphics::Direct3D11::{
+    ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Resource, D3D11_BIND_RENDER_TARGET,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+};
+use windows::Win32::Graphics::Direct3D11on12::{
+    D3D11On12CreateDevice, ID3D11On12Device, D3D11_RESOURCE_FLAGS,
+};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET,
+};
+use windows::Win32::Graphics::Dxgi::{IDXGISurface, IDXGISwapChain3};
+use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11SurfaceFromDXGISurface;
+use windows_app::Microsoft::UI::Xaml::Controls::SwapChainPanel;
+
+const TICKS_PER_SECOND: i64 = 10_000_000;
+
+thread_local! {
+    static NATIVE_PLAYER: RefCell<Option<Dx12VideoPlayer>> = RefCell::new(None);
+}
+
+/// Zero-copy DirectX 12 frame sink backed by `IDXGISwapChain3` backbuffers wrapped via `ID3D11On12Device`
+/// so Windows Media Foundation can copy GPU-decoded video frames directly onto the DirectX 12 command queue.
+struct Dx12FrameSink {
+    swap_chain: IDXGISwapChain3,
+    d3d11on12: ID3D11On12Device,
+    d3d11_context: ID3D11DeviceContext,
+    wrapped_buffers: Vec<ID3D11Resource>,
+    surfaces: Vec<IDirect3DSurface>,
+}
+
+// SAFETY: The D3D11On12 device runs with `ID3D11Multithread::SetMultithreadProtected(true)` over our
+// thread-safe DirectX 12 `ID3D12CommandQueue`, and DXGI / WinRT `IDirect3DSurface` interfaces are agile.
+unsafe impl Send for Dx12FrameSink {}
+
+impl Dx12FrameSink {
+    fn copy_and_present(&self, mp: &MediaPlayer) {
+        unsafe {
+            let index = self.swap_chain.GetCurrentBackBufferIndex() as usize;
+            let Some(wrapped) = self.wrapped_buffers.get(index) else {
+                return;
+            };
+            let Some(surface) = self.surfaces.get(index) else {
+                return;
+            };
+
+            let resources = [Some(wrapped.clone())];
+            self.d3d11on12.AcquireWrappedResources(&resources);
+            let copied = mp.CopyFrameToVideoSurface(surface).is_ok();
+            self.d3d11on12.ReleaseWrappedResources(&resources);
+            // Flush submits directly into the underlying DirectX 12 command queue.
+            self.d3d11_context.Flush();
+            if copied {
+                let _ = self.swap_chain.Present(1, 0);
+            }
+        }
+    }
+}
+
+struct Dx12VideoPlayer {
+    _dx12: Dx12SwapChain,
+    _d3d11_device: ID3D11Device,
+    media_player: MediaPlayer,
+    current_url: String,
+    muted: bool,
+}
+
+impl Dx12VideoPlayer {
+    fn create(panel: &SwapChainPanel) -> Result<Self> {
+        // 1. Create the primary DirectX 12 device, direct command queue, and composition IDXGISwapChain3.
+        let dx12 = Dx12SwapChain::new(panel)?;
+
+        unsafe {
+            // 2. Attach a zero-copy D3D11On12 interop bridge onto our DirectX 12 device & command queue
+            //    so WinRT MediaPlayer::CopyFrameToVideoSurface writes straight into our DX12 backbuffers.
+            let mut d3d11_device: Option<ID3D11Device> = None;
+            let mut d3d11_context: Option<ID3D11DeviceContext> = None;
+            let queues = [Some(dx12.queue.cast::<IUnknown>()?)];
+            let feature_levels = [D3D_FEATURE_LEVEL_11_0];
+            D3D11On12CreateDevice(
+                &dx12.device,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT.0,
+                &feature_levels,
+                &queues,
+                0,
+                &mut d3d11_device,
+                &mut d3d11_context,
+                std::ptr::null_mut(),
+            )?;
+
+            let d3d11_device = d3d11_device
+                .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+            let d3d11_context = d3d11_context
+                .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+
+            if let Ok(mt) = d3d11_device.cast::<ID3D11Multithread>() {
+                let _ = mt.SetMultithreadProtected(BOOL(1));
+            }
+
+            let d3d11on12: ID3D11On12Device = d3d11_device.cast()?;
+            let flags = D3D11_RESOURCE_FLAGS {
+                BindFlags: D3D11_BIND_RENDER_TARGET.0,
+                ..Default::default()
+            };
+
+            let mut wrapped_buffers = Vec::with_capacity(dx12.buffers.len());
+            let mut surfaces = Vec::with_capacity(dx12.buffers.len());
+            for backbuffer in &dx12.buffers {
+                let mut wrapped: Option<ID3D11Resource> = None;
+                d3d11on12.CreateWrappedResource(
+                    backbuffer,
+                    &flags,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_PRESENT,
+                    &mut wrapped,
+                )?;
+                let wrapped = wrapped.ok_or_else(|| {
+                    windows::core::Error::from(windows::Win32::Foundation::E_FAIL)
+                })?;
+                let dxgi_surface: IDXGISurface = wrapped.cast()?;
+                let winrt_surface = CreateDirect3D11SurfaceFromDXGISurface(&dxgi_surface)?
+                    .cast::<IDirect3DSurface>()?;
+                wrapped_buffers.push(wrapped);
+                surfaces.push(winrt_surface);
+            }
+
+            let media_player = MediaPlayer::new()?;
+            media_player.SetIsVideoFrameServerEnabled(true)?;
+            media_player.SetAutoPlay(true)?;
+
+            let sink = Dx12FrameSink {
+                swap_chain: dx12.swap_chain.clone(),
+                d3d11on12,
+                d3d11_context,
+                wrapped_buffers,
+                surfaces,
+            };
+            let frame_handler =
+                TypedEventHandler::<MediaPlayer, IInspectable>::new(move |sender, _args| {
+                    if let Some(mp) = sender {
+                        sink.copy_and_present(mp);
+                    }
+                    Ok(())
+                });
+            media_player.VideoFrameAvailable(&frame_handler)?;
+
+            Ok(Self {
+                _dx12: dx12,
+                _d3d11_device: d3d11_device,
+                media_player,
+                current_url: String::new(),
+                muted: false,
+            })
+        }
+    }
+
+    fn load_and_play(&mut self, url: &str, title: &str, poster_url: Option<&str>) -> Result<()> {
+        if self.current_url == url {
+            let _ = self.media_player.Play();
+            return Ok(());
+        }
+        let uri = Uri::CreateUri(&HSTRING::from(url))?;
+        let source = MediaSource::CreateFromUri(&uri)?;
+        self.media_player.SetSource(&source)?;
+        self.update_smtc(title, poster_url);
+        self.media_player.Play()?;
+        self.current_url = url.to_string();
+        tracing::info!("Started DirectX 12 + Windows Media Foundation playback: {title}");
+        Ok(())
+    }
+
+    fn update_smtc(&self, title: &str, poster_url: Option<&str>) {
+        if let Ok(smtc) = self.media_player.SystemMediaTransportControls() {
+            let _ = smtc.SetIsEnabled(true);
+            let _ = smtc.SetIsPlayEnabled(true);
+            let _ = smtc.SetIsPauseEnabled(true);
+            if let Ok(updater) = smtc.DisplayUpdater() {
+                let _ = updater.SetType(MediaPlaybackType::Video);
+                if let Ok(props) = updater.VideoProperties() {
+                    let _ = props.SetTitle(&HSTRING::from(title));
+                    let _ = props.SetSubtitle(&HSTRING::from("StremioRS"));
+                }
+                if let Some(poster) = poster_url {
+                    if let Ok(uri) = Uri::CreateUri(&HSTRING::from(poster)) {
+                        if let Ok(thumb) = RandomAccessStreamReference::CreateFromUri(&uri) {
+                            let _ = updater.SetThumbnail(&thumb);
+                        }
+                    }
+                }
+                let _ = updater.Update();
+            }
+        }
+    }
+}
+
+pub fn attach_and_play(
+    panel: &SwapChainPanel,
+    url: &str,
+    title: &str,
+    poster_url: Option<&str>,
+) -> Result<()> {
+    NATIVE_PLAYER.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if let Some(existing) = guard.take() {
+            let _ = existing.media_player.Pause();
+            let _ = existing.media_player.Close();
+        }
+        let mut player = Dx12VideoPlayer::create(panel)?;
+        player.load_and_play(url, title, poster_url)?;
+        *guard = Some(player);
+        Ok(())
+    })
+}
+
+pub fn toggle_play_pause() -> bool {
+    NATIVE_PLAYER.with(|slot| {
+        let guard = slot.borrow();
+        let Some(player) = guard.as_ref() else {
+            return false;
+        };
+        let is_playing = player
+            .media_player
+            .PlaybackSession()
+            .and_then(|s| s.PlaybackState())
+            .map(|st| st == MediaPlaybackState::Playing)
+            .unwrap_or(false);
+        if is_playing {
+            let _ = player.media_player.Pause();
+            false
+        } else {
+            let _ = player.media_player.Play();
+            true
+        }
+    })
+}
+
+pub fn seek_relative(delta_seconds: i64) {
+    NATIVE_PLAYER.with(|slot| {
+        let guard = slot.borrow();
+        let Some(player) = guard.as_ref() else {
+            return;
+        };
+        if let Ok(session) = player.media_player.PlaybackSession() {
+            if let Ok(pos) = session.Position() {
+                let target = (pos.Duration + delta_seconds * TICKS_PER_SECOND).max(0);
+                let _ = session.SetPosition(TimeSpan { Duration: target });
+            }
+        }
+    });
+}
+
+pub fn toggle_mute() -> bool {
+    NATIVE_PLAYER.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(player) = guard.as_mut() else {
+            return false;
+        };
+        player.muted = !player.muted;
+        let _ = player.media_player.SetIsMuted(player.muted);
+        player.muted
+    })
+}
+
+pub fn shutdown() {
+    NATIVE_PLAYER.with(|slot| {
+        if let Some(player) = slot.borrow_mut().take() {
+            let _ = player.media_player.Pause();
+            let _ = player.media_player.Close();
+        }
+    });
+}

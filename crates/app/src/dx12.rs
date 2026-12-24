@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::mem::ManuallyDrop;
 use windows::core::{Interface, Result};
-use windows::Win32::Foundation::BOOL;
+use windows::Win32::Foundation::{BOOL, HANDLE};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -9,33 +9,37 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows_app::Microsoft::UI::Xaml::Controls::SwapChainPanel;
 use windows_app::Microsoft::UI::Xaml::Media::ISwapChainPanelNative;
 
-const WIDTH: u32 = 960;
-const HEIGHT: u32 = 540;
-const BUFFER_COUNT: u32 = 2;
+pub const WIDTH: u32 = 1280;
+pub const HEIGHT: u32 = 720;
+pub const BUFFER_COUNT: u32 = 2;
 
 thread_local! {
-    static PLAYER: RefCell<Option<Dx12Player>> = RefCell::new(None);
+    static FALLBACK_SURFACE: RefCell<Option<Dx12SwapChain>> = RefCell::new(None);
 }
 
+/// Attaches a standalone DirectX 12 `IDXGISwapChain3` to `panel` and presents a cleared dark frame.
 pub fn attach(panel: &SwapChainPanel) -> Result<()> {
-    let player = Dx12Player::new(panel)?;
-    PLAYER.with(|slot| *slot.borrow_mut() = Some(player));
+    let surface = Dx12SwapChain::new(panel)?;
+    FALLBACK_SURFACE.with(|slot| *slot.borrow_mut() = Some(surface));
     Ok(())
 }
 
-struct Dx12Player {
-    _device: ID3D12Device,
-    queue: ID3D12CommandQueue,
-    swap_chain: IDXGISwapChain3,
+/// Core DirectX 12 presentation surface bound directly to a WinUI 3 `SwapChainPanel`.
+pub struct Dx12SwapChain {
+    pub device: ID3D12Device,
+    pub queue: ID3D12CommandQueue,
+    pub swap_chain: IDXGISwapChain3,
     allocator: ID3D12CommandAllocator,
     command_list: ID3D12GraphicsCommandList,
     _descriptor_heap: ID3D12DescriptorHeap,
-    buffers: Vec<ID3D12Resource>,
+    pub buffers: Vec<ID3D12Resource>,
     views: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    fence: ID3D12Fence,
+    fence_value: u64,
 }
 
-impl Dx12Player {
-    fn new(panel: &SwapChainPanel) -> Result<Self> {
+impl Dx12SwapChain {
+    pub fn new(panel: &SwapChainPanel) -> Result<Self> {
         unsafe {
             let mut device: Option<ID3D12Device> = None;
             D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device)?;
@@ -52,7 +56,7 @@ impl Dx12Player {
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: WIDTH,
                 Height: HEIGHT,
-                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
                 SampleDesc: DXGI_SAMPLE_DESC {
                     Count: 1,
                     Quality: 0,
@@ -64,8 +68,9 @@ impl Dx12Player {
                 AlphaMode: DXGI_ALPHA_MODE_IGNORE,
                 ..Default::default()
             };
+            // On DirectX 12, DXGI requires the ID3D12CommandQueue (not ID3D12Device) to create the swap chain.
             let swap_chain = factory
-                .CreateSwapChainForComposition(&device, &desc, None)?
+                .CreateSwapChainForComposition(&queue, &desc, None)?
                 .cast::<IDXGISwapChain3>()?;
             let native = panel.cast::<ISwapChainPanelNative>()?;
             native.SetSwapChain(&swap_chain.cast::<IDXGISwapChain>()?)?;
@@ -98,8 +103,10 @@ impl Dx12Player {
                 views.push(view);
             }
 
-            let mut player = Self {
-                _device: device,
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+
+            let mut surface = Self {
+                device,
                 queue,
                 swap_chain,
                 allocator,
@@ -107,13 +114,16 @@ impl Dx12Player {
                 _descriptor_heap: descriptor_heap,
                 buffers,
                 views,
+                fence,
+                fence_value: 0,
             };
-            player.clear_and_present()?;
-            Ok(player)
+            surface.clear_and_present()?;
+            surface.wait_for_gpu()?;
+            Ok(surface)
         }
     }
 
-    fn clear_and_present(&mut self) -> Result<()> {
+    pub fn clear_and_present(&mut self) -> Result<()> {
         unsafe {
             self.allocator.Reset()?;
             self.command_list.Reset(&self.allocator, None)?;
@@ -140,6 +150,19 @@ impl Dx12Player {
             self.queue
                 .ExecuteCommandLists(&[Some(self.command_list.cast::<ID3D12CommandList>()?)]);
             self.swap_chain.Present(1, 0)?;
+            Ok(())
+        }
+    }
+
+    pub fn wait_for_gpu(&mut self) -> Result<()> {
+        unsafe {
+            self.fence_value += 1;
+            let target = self.fence_value;
+            self.queue.Signal(&self.fence, target)?;
+            if self.fence.GetCompletedValue() < target {
+                // Per DirectX 12 spec, passing a null HANDLE blocks until the fence reaches `target`.
+                self.fence.SetEventOnCompletion(target, HANDLE::default())?;
+            }
             Ok(())
         }
     }

@@ -1,8 +1,10 @@
+use crate::meta::MetaDetail;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct LibraryItem {
+    #[serde(rename = "_id", alias = "id")]
     pub id: String,
     #[serde(default)]
     pub r#type: String,
@@ -22,6 +24,35 @@ pub struct LibraryItem {
     pub mtime: Option<String>,
     #[serde(default)]
     pub state: LibraryItemState,
+}
+
+impl LibraryItem {
+    pub fn from_meta(meta: &MetaDetail) -> Self {
+        Self {
+            id: meta.id.clone(),
+            r#type: meta.r#type.clone().unwrap_or_else(|| "movie".to_string()),
+            name: meta.name.clone(),
+            poster: meta.poster.clone(),
+            poster_shape: Some("poster".to_string()),
+            removed: false,
+            temp: false,
+            ctime: None,
+            mtime: None,
+            state: LibraryItemState::default(),
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        !self.removed && !self.temp
+    }
+
+    pub fn progress_fraction(&self) -> Option<f32> {
+        if self.state.duration > 0 && self.state.time_offset > 0 {
+            Some((self.state.time_offset as f32 / self.state.duration as f32).clamp(0.0, 1.0))
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]

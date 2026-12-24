@@ -57,6 +57,11 @@ if ([string]::IsNullOrWhiteSpace($SdkRoot)) {
     $SdkRoot = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
 }
 $sdk = Get-ChildItem -Path $SdkRoot -Directory -ErrorAction SilentlyContinue |
+    Where-Object {
+        $_.Name -match '^\d+\.\d+\.\d+\.\d+$' -and
+        (Test-Path (Join-Path $_.FullName "x64\makeappx.exe")) -and
+        (Test-Path (Join-Path $_.FullName "x64\signtool.exe"))
+    } |
     Sort-Object { [version]$_.Name } -Descending |
     Select-Object -First 1
 if (-not $sdk) {

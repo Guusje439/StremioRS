@@ -38,6 +38,13 @@
         Square44x44Logo="Assets\Square44x44Logo.png"
         BackgroundColor="transparent" />
       <desktop:Extension Category="windows.fullTrustProcess" />
+      <Extensions>
+        <uap:Extension Category="windows.protocol">
+          <uap:Protocol Name="stremio">
+            <uap:DisplayName>StremioRS Addon &amp; Stream Link</uap:DisplayName>
+          </uap:Protocol>
+        </uap:Extension>
+      </Extensions>
     </Application>
   </Applications>
   <Capabilities>

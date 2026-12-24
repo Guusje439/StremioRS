@@ -3,11 +3,13 @@ pub mod catalog;
 pub mod library;
 pub mod meta;
 pub mod state;
+pub mod storage;
 pub mod stremio_api;
 
 pub use addon::{AddonManifest, AddonTransport};
 pub use catalog::{Catalog, CatalogItem, CatalogType};
 pub use library::{LibraryItem, LibraryItemState};
-pub use meta::{MetaDetail, MetaPreview, Stream};
+pub use meta::{parse_stremio_protocol_uri, MetaDetail, MetaPreview, Stream, Video};
 pub use state::{AppAction, AppEvent, AppState, AppStore, View};
+pub use storage::{AppPreferences, PersistedState, DEFAULT_STREAMING_SERVER_URL};
 pub use stremio_api::{StremioApiClient, StremioCredentials};
