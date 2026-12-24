@@ -8,7 +8,9 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use stremio_core_rs::addon::AddonResource;
-use stremio_core_rs::{AppAction, AppState, AppStore, CatalogItem, LibraryItem, Stream, View};
+use stremio_core_rs::{
+    AppAction, AppState, AppStore, CatalogItem, LibraryItem, MetaDetail, Stream, View,
+};
 use windows::core::{implement, IInspectable, Interface, Result, HSTRING};
 use windows::Foundation::TypedEventHandler;
 use windows::System::{VirtualKey, VirtualKeyModifiers};
@@ -58,7 +60,6 @@ const BORDER_SUBTLE: u32 = 0x16_FF_FF_FF;
 const BORDER_ACCENT: u32 = 0xCC_8B_6B_FF;
 const STREMIO_PURPLE: u32 = 0xFF_7B_5B_F5;
 const STREMIO_PURPLE_SOFT: u32 = 0x34_8B_6B_FF;
-const STREMIO_GREEN: u32 = 0xFF_22_B3_65;
 const TEXT_PRIMARY: u32 = 0xFF_F5_F5_F8;
 const TEXT_SECONDARY: u32 = 0xFF_B4_B4_C2;
 const TEXT_MUTED: u32 = 0xFF_84_84_96;
@@ -97,6 +98,10 @@ struct PlayerUiHandles {
     last_playing: Option<bool>,
     last_elapsed_sec: u64,
     last_duration_sec: u64,
+    last_synced_sec: u64,
+    active_meta: Option<MetaDetail>,
+    active_video_id: Option<String>,
+    store: Arc<AppStore>,
     poller_alive: Arc<AtomicBool>,
 }
 
@@ -115,9 +120,29 @@ thread_local! {
         RefCell::new(HashMap::new());
 }
 
+/// Persists and cloud-syncs the current playback position before closing or switching away.
+fn flush_playback_progress() {
+    let progress = player::playback_progress();
+    PLAYER_UI.with(|slot| {
+        if let Some(ui) = slot.borrow().as_ref() {
+            if let (Some((pos, dur, _)), Some(meta)) = (progress, ui.active_meta.as_ref()) {
+                if dur > 10.0 && pos >= 3.0 {
+                    ui.store.dispatch(AppAction::RecordPlaybackProgress {
+                        meta: meta.clone(),
+                        video_id: ui.active_video_id.clone(),
+                        position_seconds: pos,
+                        duration_seconds: dur,
+                    });
+                }
+            }
+        }
+    });
+}
+
 /// Releases all WinUI/WinRT COM handles stored in thread-local state before WinUI/COM shutdown.
 /// Prevents `combase.dll` access violations when thread-locals drop after `Application::Start`.
 pub fn shutdown_ui() {
+    flush_playback_progress();
     PLAYER_UI.with(|slot| *slot.borrow_mut() = None);
     player::shutdown();
     crate::dx12::shutdown();
@@ -763,6 +788,7 @@ fn render_state(state: AppState) -> Result<()> {
         handles.last_rendered_rev = state.content_rev;
 
         if state.active_view != View::Player {
+            flush_playback_progress();
             PLAYER_UI.with(|slot| *slot.borrow_mut() = None);
             player::shutdown();
         }
@@ -1015,7 +1041,9 @@ fn build_continue_card(item: &LibraryItem, store: &Arc<AppStore>) -> Result<mux:
     name.SetMaxLines(1)?;
     footer.Children()?.Append(&name)?;
 
-    let sub = if pct > 0.0 {
+    let sub = if item.is_watched() {
+        format!("{}  •  Watched", item.r#type)
+    } else if pct > 0.0 {
         format!(
             "{}  •  {}% watched",
             item.r#type,
@@ -2015,8 +2043,13 @@ fn build_detail_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
         Bottom: 0.0,
     })?;
 
+    let resume_sec = state.resume_position_seconds(&meta.id, state.selected_video_id.as_deref());
     if let Some(first_stream) = state.selected_streams.first() {
-        let play_btn = accent_button("▶  Watch Now")?;
+        let play_label = match resume_sec {
+            Some(sec) => format!("▶  Resume ({})", format_duration(sec)),
+            None => "▶  Watch Now".to_string(),
+        };
+        let play_btn = accent_button(&play_label)?;
         let store_play = Arc::clone(store);
         let first_clone = first_stream.clone();
         let server_url = state.preferences.streaming_server_url.clone();
@@ -2035,7 +2068,7 @@ fn build_detail_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
     } else {
         "+  Add to Library"
     })?)?;
-    lib_btn.SetCornerRadius(corner_radius(18.0))?;
+    lib_btn.SetCornerRadius(corner_radius(6.0))?;
     lib_btn.SetPadding(mux::Thickness {
         Left: 16.0,
         Top: 8.0,
@@ -2047,11 +2080,12 @@ fn build_detail_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
     } else {
         SURFACE_CARD_ELEVATED
     })?)?;
-    lib_btn.SetBorderBrush(&solid_brush(if in_library {
-        STREMIO_GREEN
-    } else {
-        BORDER_SUBTLE
-    })?)?;
+    lib_btn.SetBorderThickness(mux::Thickness {
+        Left: 0.0,
+        Top: 0.0,
+        Right: 0.0,
+        Bottom: 0.0,
+    })?;
     let store_lib = Arc::clone(store);
     let meta_clone = meta.clone();
     let lib_handler = mux::RoutedEventHandler::new(move |_s, _a| {
@@ -2062,6 +2096,71 @@ fn build_detail_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
     });
     lib_btn.Click(&lib_handler)?;
     actions.Children()?.Append(&lib_btn)?;
+
+    let is_watched = state.is_watched(&meta.id);
+    let watched_btn = mxc::Button::new()?;
+    watched_btn.SetContent(&text_content(if is_watched {
+        "✓  Watched"
+    } else {
+        "Mark Watched"
+    })?)?;
+    watched_btn.SetCornerRadius(corner_radius(6.0))?;
+    watched_btn.SetPadding(mux::Thickness {
+        Left: 14.0,
+        Top: 8.0,
+        Right: 14.0,
+        Bottom: 8.0,
+    })?;
+    watched_btn.SetBackground(&solid_brush(if is_watched {
+        STREMIO_PURPLE_SOFT
+    } else {
+        SURFACE_CARD_ELEVATED
+    })?)?;
+    watched_btn.SetBorderThickness(mux::Thickness {
+        Left: 0.0,
+        Top: 0.0,
+        Right: 0.0,
+        Bottom: 0.0,
+    })?;
+    let store_watch = Arc::clone(store);
+    let meta_watch = meta.clone();
+    let watch_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+        store_watch.dispatch(AppAction::ToggleWatched {
+            meta: meta_watch.clone(),
+        });
+        Ok(())
+    });
+    watched_btn.Click(&watch_handler)?;
+    actions.Children()?.Append(&watched_btn)?;
+
+    if resume_sec.is_some() {
+        let reset_btn = mxc::Button::new()?;
+        reset_btn.SetContent(&text_content("Reset Progress")?)?;
+        reset_btn.SetCornerRadius(corner_radius(6.0))?;
+        reset_btn.SetPadding(mux::Thickness {
+            Left: 12.0,
+            Top: 8.0,
+            Right: 12.0,
+            Bottom: 8.0,
+        })?;
+        reset_btn.SetBackground(&solid_brush(SURFACE_CARD)?)?;
+        reset_btn.SetBorderThickness(mux::Thickness {
+            Left: 0.0,
+            Top: 0.0,
+            Right: 0.0,
+            Bottom: 0.0,
+        })?;
+        let store_reset = Arc::clone(store);
+        let reset_id = meta.id.clone();
+        let reset_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+            store_reset.dispatch(AppAction::ClearProgress {
+                meta_id: reset_id.clone(),
+            });
+            Ok(())
+        });
+        reset_btn.Click(&reset_handler)?;
+        actions.Children()?.Append(&reset_btn)?;
+    }
 
     if let Some(trailer_id) = meta
         .trailers
@@ -2325,8 +2424,14 @@ fn build_player_page(
         .as_ref()
         .and_then(|m| m.poster.as_deref());
 
+    let resume_seconds = state.selected_meta.as_ref().and_then(|meta| {
+        state.resume_position_seconds(&meta.id, state.selected_video_id.as_deref())
+    });
+
     if let Some(ref play_url) = embedded_url {
-        if let Err(err) = player::attach_and_play(&playback_panel, play_url, title_str, poster) {
+        if let Err(err) =
+            player::attach_and_play(&playback_panel, play_url, title_str, poster, resume_seconds)
+        {
             tracing::warn!("Media player fallback to cleared surface: {err}");
             let _ = crate::dx12::attach(&playback_panel);
         } else {
@@ -2394,6 +2499,7 @@ fn build_player_page(
     let close_btn = fluent_icon_button(mxc::Symbol::Back, 38.0, "Close Player", "Back (Esc)")?;
     let store_close = Arc::clone(store);
     let close_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+        flush_playback_progress();
         PLAYER_UI.with(|slot| *slot.borrow_mut() = None);
         player::shutdown();
         store_close.dispatch(AppAction::ClosePlayer);
@@ -2759,6 +2865,7 @@ fn build_player_page(
                     .unwrap_or(false)
             });
             if !exited_fs {
+                flush_playback_progress();
                 PLAYER_UI.with(|slot| *slot.borrow_mut() = None);
                 player::shutdown();
                 store_esc.dispatch(AppAction::ClosePlayer);
@@ -2777,6 +2884,7 @@ fn build_player_page(
     // Start low-overhead progress poller (updates XAML only when displayed second changes).
     let poller_alive = Arc::new(AtomicBool::new(true));
     let alive_flag = Arc::clone(&poller_alive);
+    let initial_synced = resume_seconds.unwrap_or(0.0).floor() as u64;
     PLAYER_UI.with(|slot| {
         *slot.borrow_mut() = Some(PlayerUiHandles {
             playback_panel,
@@ -2787,6 +2895,10 @@ fn build_player_page(
             last_playing: Some(true),
             last_elapsed_sec: u64::MAX,
             last_duration_sec: 0,
+            last_synced_sec: initial_synced,
+            active_meta: state.selected_meta.clone(),
+            active_video_id: state.selected_video_id.clone(),
+            store: Arc::clone(store),
             poller_alive,
         });
     });
@@ -2843,6 +2955,19 @@ fn tick_player_ui() {
             };
             if let Ok(icon) = mxc::SymbolIcon::CreateInstanceWithSymbol(sym) {
                 let _ = ui.play_pause_btn.SetContent(&icon);
+            }
+        }
+
+        // Periodically save & cloud-sync watch progress every ~20s of playback.
+        if dur_sec >= 10 && pos_sec >= 5 && pos_sec.abs_diff(ui.last_synced_sec) >= 20 {
+            ui.last_synced_sec = pos_sec;
+            if let Some(meta) = ui.active_meta.as_ref() {
+                ui.store.dispatch(AppAction::RecordPlaybackProgress {
+                    meta: meta.clone(),
+                    video_id: ui.active_video_id.clone(),
+                    position_seconds: pos,
+                    duration_seconds: dur,
+                });
             }
         }
     });
@@ -3059,34 +3184,168 @@ fn build_settings_page(
 
     panel.Children()?.Append(&page_title("Settings")?)?;
 
-    // 1. Account (General)
+    // 1. Account (General — Stremio Account Profile, Cloud Sync & Registration)
     let acct_card = surface_card()?;
     let acct_stack = mxc::StackPanel::new()?;
-    acct_stack.SetSpacing(10.0)?;
+    acct_stack.SetSpacing(14.0)?;
     acct_stack
         .Children()?
         .Append(&section_title("General  •  Stremio Account")?)?;
 
     if let Some(email) = &state.credentials.email {
-        acct_stack
+        let profile = state.credentials.profile.as_ref();
+        let display_name = profile
+            .map(|p| p.display_name().to_string())
+            .unwrap_or_else(|| email.clone());
+        let initials = profile.map(|p| p.initials()).unwrap_or_else(|| {
+            email
+                .chars()
+                .next()
+                .map(|c| c.to_uppercase().to_string())
+                .unwrap_or_else(|| "S".to_string())
+        });
+
+        // Profile identity header: circular avatar + display name + email + Trakt/member badges
+        let profile_row = mxc::StackPanel::new()?;
+        profile_row.SetOrientation(mxc::Orientation::Horizontal)?;
+        profile_row.SetSpacing(14.0)?;
+        profile_row.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+
+        let avatar_ring = mxc::Border::new()?;
+        avatar_ring.SetWidth(54.0)?;
+        avatar_ring.SetHeight(54.0)?;
+        avatar_ring.SetCornerRadius(corner_radius(27.0))?;
+        avatar_ring.SetBackground(&solid_brush(STREMIO_PURPLE)?)?;
+        let avatar_loaded = profile
+            .and_then(|p| p.avatar.as_deref())
+            .map(str::trim)
+            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+            .and_then(|u| cached_bitmap(u, 112));
+        if let Some(bitmap) = avatar_loaded {
+            let av_img = mxc::Image::new()?;
+            av_img.SetStretch(mxm::Stretch::UniformToFill)?;
+            av_img.SetSource(&bitmap)?;
+            avatar_ring.SetChild(&av_img)?;
+        } else {
+            let init_tb = styled_text(&initials, 19.0, TEXT_PRIMARY, Some(FONT_BOLD))?;
+            init_tb.SetHorizontalAlignment(mux::HorizontalAlignment::Center)?;
+            init_tb.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+            avatar_ring.SetChild(&init_tb)?;
+        }
+        profile_row.Children()?.Append(&avatar_ring)?;
+
+        let id_col = mxc::StackPanel::new()?;
+        id_col.SetSpacing(3.0)?;
+        id_col.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+        id_col
             .Children()?
-            .Append(&muted_text(&format!("Signed in as {email}"))?)?;
+            .Append(&styled_text(&display_name, 16.0, TEXT_PRIMARY, Some(FONT_SEMIBOLD))?)?;
+
+        let mut meta_parts = vec![email.clone()];
+        if let Some(since) = profile.and_then(|p| p.member_since_date()) {
+            meta_parts.push(format!("Member since {since}"));
+        }
+        id_col
+            .Children()?
+            .Append(&styled_text(&meta_parts.join("  •  "), 12.0, TEXT_MUTED, None)?)?;
+
+        let badge_row = mxc::StackPanel::new()?;
+        badge_row.SetOrientation(mxc::Orientation::Horizontal)?;
+        badge_row.SetSpacing(8.0)?;
+        badge_row.SetMargin(mux::Thickness {
+            Left: 0.0,
+            Top: 4.0,
+            Right: 0.0,
+            Bottom: 0.0,
+        })?;
+        badge_row.Children()?.Append(&account_badge(
+            "Cloud Sync Active",
+            0x34_22_B3_65,
+            TEXT_PRIMARY,
+        )?)?;
+        if profile.map(|p| p.trakt_connected).unwrap_or(false) {
+            badge_row.Children()?.Append(&account_badge(
+                "Trakt Connected",
+                STREMIO_PURPLE_SOFT,
+                TEXT_PRIMARY,
+            )?)?;
+        }
+        id_col.Children()?.Append(&badge_row)?;
+        profile_row.Children()?.Append(&id_col)?;
+        acct_stack.Children()?.Append(&profile_row)?;
+
+        // 4-tile Account Stats bar (Addons, Library, Watched, Watch Time)
+        let stats_grid = mxc::Grid::new()?;
+        stats_grid.SetColumnSpacing(10.0)?;
+        let scols = stats_grid.ColumnDefinitions()?;
+        for _ in 0..4 {
+            let cd = mxc::ColumnDefinition::new()?;
+            cd.SetWidth(mux::GridLength {
+                Value: 1.0,
+                GridUnitType: mux::GridUnitType::Star,
+            })?;
+            scols.Append(&cd)?;
+        }
+        let watch_mins = state.total_watch_time_minutes();
+        let watch_label = if watch_mins >= 60 {
+            format!("{}h {}m", watch_mins / 60, watch_mins % 60)
+        } else {
+            format!("{watch_mins}m")
+        };
+        let stat_items = [
+            (state.addons.len().to_string(), "Synced Addons"),
+            (state.active_library_items().len().to_string(), "Library Items"),
+            (state.watched_count().to_string(), "Watched Titles"),
+            (watch_label, "Watch Time"),
+        ];
+        for (idx, (value, label)) in stat_items.iter().enumerate() {
+            let tile = mxc::Border::new()?;
+            tile.SetBackground(&solid_brush(SURFACE_CARD_ELEVATED)?)?;
+            tile.SetCornerRadius(corner_radius(8.0))?;
+            tile.SetPadding(mux::Thickness {
+                Left: 14.0,
+                Top: 10.0,
+                Right: 14.0,
+                Bottom: 10.0,
+            })?;
+            let ts = mxc::StackPanel::new()?;
+            ts.SetSpacing(2.0)?;
+            ts.Children()?
+                .Append(&styled_text(value, 18.0, TEXT_PRIMARY, Some(FONT_BOLD))?)?;
+            ts.Children()?
+                .Append(&styled_text(label, 11.0, TEXT_MUTED, None)?)?;
+            tile.SetChild(&ts)?;
+            mxc::Grid::SetColumn(&tile, idx as i32)?;
+            stats_grid.Children()?.Append(&tile)?;
+        }
+        acct_stack.Children()?.Append(&stats_grid)?;
 
         let acct_actions = mxc::StackPanel::new()?;
         acct_actions.SetOrientation(mxc::Orientation::Horizontal)?;
         acct_actions.SetSpacing(10.0)?;
 
-        let sync_btn = accent_button("Sync Library & Addons")?;
+        let sync_btn = accent_button("Sync Account Now")?;
         let store_sync = Arc::clone(store);
         let sync_handler = mux::RoutedEventHandler::new(move |_s, _a| {
-            store_sync.dispatch(AppAction::LoadLibrary);
+            store_sync.dispatch(AppAction::SyncAccount);
             Ok(())
         });
         sync_btn.Click(&sync_handler)?;
         acct_actions.Children()?.Append(&sync_btn)?;
 
+        let web_btn = mxc::Button::new()?;
+        web_btn.SetContent(&text_content("Manage on stremio.com")?)?;
+        web_btn.SetCornerRadius(corner_radius(6.0))?;
+        let web_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+            let _ = open_uri("https://www.stremio.com/acc-settings");
+            Ok(())
+        });
+        web_btn.Click(&web_handler)?;
+        acct_actions.Children()?.Append(&web_btn)?;
+
         let logout_btn = mxc::Button::new()?;
         logout_btn.SetContent(&text_content("Sign out")?)?;
+        logout_btn.SetCornerRadius(corner_radius(6.0))?;
         let store_out = Arc::clone(store);
         let logout_handler = mux::RoutedEventHandler::new(move |_s, _a| {
             store_out.dispatch(AppAction::Logout);
@@ -3098,7 +3357,7 @@ fn build_settings_page(
         acct_stack.Children()?.Append(&acct_actions)?;
     } else {
         acct_stack.Children()?.Append(&muted_text(
-            "Sign in with your Stremio account to sync your installed addons and Library across devices.",
+            "Sign in or create a free Stremio account to sync your installed addons, Library, watched status, and playback resume points across all devices.",
         )?)?;
 
         let email_box = mxc::TextBox::new()?;
@@ -3109,6 +3368,10 @@ fn build_settings_page(
         let pass_box = mxc::PasswordBox::new()?;
         pass_box.SetHeader(&text_content("Password")?)?;
         acct_stack.Children()?.Append(&pass_box)?;
+
+        let auth_row = mxc::StackPanel::new()?;
+        auth_row.SetOrientation(mxc::Orientation::Horizontal)?;
+        auth_row.SetSpacing(10.0)?;
 
         let login_btn = accent_button("Sign in")?;
         let store_login = Arc::clone(store);
@@ -3123,7 +3386,32 @@ fn build_settings_page(
             Ok(())
         });
         login_btn.Click(&login_handler)?;
-        acct_stack.Children()?.Append(&login_btn)?;
+        auth_row.Children()?.Append(&login_btn)?;
+
+        let register_btn = mxc::Button::new()?;
+        register_btn.SetContent(&text_content("Create Account")?)?;
+        register_btn.SetCornerRadius(corner_radius(6.0))?;
+        register_btn.SetPadding(mux::Thickness {
+            Left: 16.0,
+            Top: 8.0,
+            Right: 16.0,
+            Bottom: 8.0,
+        })?;
+        let store_reg = Arc::clone(store);
+        let email_reg = email_box.clone();
+        let pass_reg = pass_box.clone();
+        let reg_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+            let email = email_reg.Text()?.to_string();
+            let password = pass_reg.Password()?.to_string();
+            if !email.is_empty() && !password.is_empty() {
+                store_reg.dispatch(AppAction::Register { email, password });
+            }
+            Ok(())
+        });
+        register_btn.Click(&reg_handler)?;
+        auth_row.Children()?.Append(&register_btn)?;
+
+        acct_stack.Children()?.Append(&auth_row)?;
     }
     acct_card.SetChild(&acct_stack)?;
     panel.Children()?.Append(&acct_card)?;
@@ -3379,6 +3667,20 @@ fn muted_text(text: &str) -> Result<mxc::TextBlock> {
     let tb = styled_text(text, 14.0, TEXT_SECONDARY, None)?;
     tb.SetTextWrapping(mux::TextWrapping::WrapWholeWords)?;
     Ok(tb)
+}
+
+fn account_badge(label: &str, bg: u32, fg: u32) -> Result<mxc::Border> {
+    let badge = mxc::Border::new()?;
+    badge.SetBackground(&solid_brush(bg)?)?;
+    badge.SetCornerRadius(corner_radius(10.0))?;
+    badge.SetPadding(mux::Thickness {
+        Left: 10.0,
+        Top: 3.0,
+        Right: 10.0,
+        Bottom: 3.0,
+    })?;
+    badge.SetChild(&styled_text(label, 11.0, fg, Some(FONT_SEMIBOLD))?)?;
+    Ok(badge)
 }
 
 fn surface_card() -> Result<mxc::Border> {

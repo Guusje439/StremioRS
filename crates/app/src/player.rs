@@ -1,5 +1,7 @@
 use crate::dx12::Dx12SwapChain;
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use windows::core::{IInspectable, IUnknown, Interface, Result, HSTRING};
 use windows::Foundation::{TimeSpan, TypedEventHandler, Uri};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DSurface;
@@ -178,10 +180,32 @@ impl Dx12VideoPlayer {
         }
     }
 
-    fn load_and_play(&mut self, url: &str, title: &str, poster_url: Option<&str>) -> Result<()> {
+    fn load_and_play(
+        &mut self,
+        url: &str,
+        title: &str,
+        poster_url: Option<&str>,
+        resume_seconds: Option<f64>,
+    ) -> Result<()> {
         if self.current_url == url {
             let _ = self.media_player.Play();
             return Ok(());
+        }
+        if let Some(sec) = resume_seconds.filter(|s| *s >= 5.0) {
+            let sought = Arc::new(AtomicBool::new(false));
+            let opened_handler =
+                TypedEventHandler::<MediaPlayer, IInspectable>::new(move |sender, _args| {
+                    if !sought.swap(true, Ordering::SeqCst) {
+                        if let Some(mp) = sender {
+                            if let Ok(session) = mp.PlaybackSession() {
+                                let target = (sec * TICKS_PER_SECOND as f64) as i64;
+                                let _ = session.SetPosition(TimeSpan { Duration: target });
+                            }
+                        }
+                    }
+                    Ok(())
+                });
+            let _ = self.media_player.MediaOpened(&opened_handler);
         }
         let uri = Uri::CreateUri(&HSTRING::from(url))?;
         let source = MediaSource::CreateFromUri(&uri)?;
@@ -222,6 +246,7 @@ pub fn attach_and_play(
     url: &str,
     title: &str,
     poster_url: Option<&str>,
+    resume_seconds: Option<f64>,
 ) -> Result<()> {
     NATIVE_PLAYER.with(|slot| {
         let mut guard = slot.borrow_mut();
@@ -230,7 +255,7 @@ pub fn attach_and_play(
             let _ = existing.media_player.Close();
         }
         let mut player = Dx12VideoPlayer::create(panel)?;
-        player.load_and_play(url, title, poster_url)?;
+        player.load_and_play(url, title, poster_url, resume_seconds)?;
         *guard = Some(player);
         Ok(())
     })

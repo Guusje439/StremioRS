@@ -1,6 +1,6 @@
 use crate::addon::AddonTransport;
 use crate::catalog::{Catalog, CatalogItem};
-use crate::library::LibraryItem;
+use crate::library::{now_iso8601_utc, LibraryItem};
 use crate::meta::{parse_stremio_protocol_uri, MetaDetail, Stream};
 use crate::storage::{default_state_path, load_state, save_state, AppPreferences, PersistedState};
 use crate::stremio_api::{StremioApiClient, StremioCredentials};
@@ -78,27 +78,66 @@ impl AppState {
     }
 
     pub fn active_library_items(&self) -> Vec<&LibraryItem> {
-        self.library
+        let mut items: Vec<&LibraryItem> = self
+            .library
             .iter()
             .filter(|item| item.is_active())
-            .collect()
+            .collect();
+        items.sort_by(|a, b| b.sort_timestamp().cmp(a.sort_timestamp()));
+        items
     }
 
     pub fn filtered_library_items(&self) -> Vec<&LibraryItem> {
-        self.library
-            .iter()
+        self.active_library_items()
+            .into_iter()
             .filter(|item| {
-                item.is_active()
-                    && (self.library_filter == "all"
-                        || item.r#type.eq_ignore_ascii_case(&self.library_filter))
+                self.library_filter == "all"
+                    || item.r#type.eq_ignore_ascii_case(&self.library_filter)
             })
             .collect()
+    }
+
+    pub fn library_item(&self, id: &str) -> Option<&LibraryItem> {
+        self.library.iter().find(|item| item.id == id)
     }
 
     pub fn is_in_library(&self, id: &str) -> bool {
         self.library
             .iter()
             .any(|item| item.id == id && item.is_active())
+    }
+
+    pub fn is_watched(&self, id: &str) -> bool {
+        self.library_item(id)
+            .map(|item| item.is_watched())
+            .unwrap_or(false)
+    }
+
+    pub fn resume_position_seconds(&self, id: &str, video_id: Option<&str>) -> Option<f64> {
+        self.library_item(id)
+            .and_then(|item| item.resume_position_seconds(video_id))
+    }
+
+    pub fn watched_count(&self) -> usize {
+        self.library
+            .iter()
+            .filter(|item| !item.removed && item.is_watched())
+            .count()
+    }
+
+    pub fn total_watch_time_minutes(&self) -> u64 {
+        let total_ms: u64 = self
+            .library
+            .iter()
+            .map(|item| {
+                if item.state.overall_time_watched > 0 {
+                    item.state.overall_time_watched
+                } else {
+                    item.state.time_watched
+                }
+            })
+            .sum();
+        total_ms / 60_000
     }
 
     pub fn available_discover_catalogs(&self) -> Vec<(String, String)> {
@@ -190,6 +229,11 @@ pub enum AppAction {
         email: String,
         password: String,
     },
+    Register {
+        email: String,
+        password: String,
+    },
+    SyncAccount,
     Logout,
     LoadBoard,
     RefreshBoard,
@@ -207,6 +251,18 @@ pub enum AppAction {
     },
     ToggleLibraryItem {
         meta: MetaDetail,
+    },
+    ToggleWatched {
+        meta: MetaDetail,
+    },
+    RecordPlaybackProgress {
+        meta: MetaDetail,
+        video_id: Option<String>,
+        position_seconds: f64,
+        duration_seconds: f64,
+    },
+    ClearProgress {
+        meta_id: String,
     },
     Search {
         query: String,
@@ -361,6 +417,8 @@ impl AppStore {
         match action {
             AppAction::Bootstrap => self.bootstrap().await?,
             AppAction::Login { email, password } => self.login(email, password).await?,
+            AppAction::Register { email, password } => self.register(email, password).await?,
+            AppAction::SyncAccount => self.sync_account().await?,
             AppAction::Logout => self.logout().await?,
             AppAction::LoadBoard => self.load_board().await?,
             AppAction::RefreshBoard => {
@@ -384,6 +442,17 @@ impl AppStore {
                 });
             }
             AppAction::ToggleLibraryItem { meta } => self.toggle_library_item(meta).await?,
+            AppAction::ToggleWatched { meta } => self.toggle_watched(meta).await?,
+            AppAction::RecordPlaybackProgress {
+                meta,
+                video_id,
+                position_seconds,
+                duration_seconds,
+            } => {
+                self.record_playback_progress(meta, video_id, position_seconds, duration_seconds)
+                    .await?
+            }
+            AppAction::ClearProgress { meta_id } => self.clear_progress(meta_id).await?,
             AppAction::Search { query } => self.search(query).await?,
             AppAction::OpenDetail { r#type, id } => self.open_detail(r#type, id).await?,
             AppAction::SelectSeason { season } => self.select_season(season).await?,
@@ -496,10 +565,19 @@ impl AppStore {
 
         let creds = self.state.read().credentials.clone();
         if creds.auth_key.is_some() {
-            let (addons_res, lib_res) = tokio::join!(
+            let (profile_res, addons_res, lib_res) = tokio::join!(
+                self.api.fetch_user_profile(&creds),
                 self.api.fetch_addon_collection(&creds),
                 self.api.fetch_library(&creds)
             );
+            if let Ok(Some(profile)) = profile_res {
+                self.update_content(|s| {
+                    if let Some(email) = profile.email.clone() {
+                        s.credentials.email = Some(email);
+                    }
+                    s.credentials.profile = Some(profile);
+                });
+            }
             if let Ok(remote_addons) = addons_res {
                 self.update_content(|s| s.addons = remote_addons);
             }
@@ -528,11 +606,18 @@ impl AppStore {
             s.status = "Signing in...".to_string();
             s.error = None;
         });
-        let creds = self.api.login(&email, &password).await?;
-        let (addons_res, lib_res) = tokio::join!(
+        let mut creds = self.api.login(&email, &password).await?;
+        let (profile_res, addons_res, lib_res) = tokio::join!(
+            self.api.fetch_user_profile(&creds),
             self.api.fetch_addon_collection(&creds),
             self.api.fetch_library(&creds)
         );
+        if let Ok(Some(profile)) = profile_res {
+            if let Some(em) = profile.email.clone() {
+                creds.email = Some(em);
+            }
+            creds.profile = Some(profile);
+        }
         let addons = addons_res?;
         let library = match lib_res {
             Ok(items) => items,
@@ -553,15 +638,91 @@ impl AppStore {
         Ok(())
     }
 
+    async fn register(&self, email: String, password: String) -> Result<()> {
+        self.update_status(|s| {
+            s.loading = true;
+            s.status = "Creating Stremio account...".to_string();
+            s.error = None;
+        });
+        let mut creds = self.api.register(&email, &password).await?;
+        let (profile_res, addons_res, lib_res) = tokio::join!(
+            self.api.fetch_user_profile(&creds),
+            self.api.fetch_addon_collection(&creds),
+            self.api.fetch_library(&creds)
+        );
+        if let Ok(Some(profile)) = profile_res {
+            creds.profile = Some(profile);
+        }
+        let addons = addons_res.unwrap_or_else(|_| self.state.read().addons.clone());
+        let library = lib_res.unwrap_or_default();
+        self.api.clear_cache();
+        self.update_content(|s| {
+            s.credentials = creds;
+            s.addons = addons;
+            s.library = library;
+            s.status = "Account created and signed in".to_string();
+        });
+        self.persist_current_state();
+        self.load_board().await?;
+        Ok(())
+    }
+
+    async fn sync_account(&self) -> Result<()> {
+        let mut creds = self.state.read().credentials.clone();
+        if creds.auth_key.is_none() {
+            self.update_status(|s| {
+                s.status = "Sign in to sync your Stremio account".to_string();
+            });
+            return Ok(());
+        }
+        self.update_status(|s| {
+            s.loading = true;
+            s.status = "Syncing profile, addons & library...".to_string();
+            s.error = None;
+        });
+        let (profile_res, addons_res, lib_res) = tokio::join!(
+            self.api.fetch_user_profile(&creds),
+            self.api.fetch_addon_collection(&creds),
+            self.api.fetch_library(&creds)
+        );
+        if let Ok(Some(profile)) = profile_res {
+            if let Some(em) = profile.email.clone() {
+                creds.email = Some(em);
+            }
+            creds.profile = Some(profile);
+        }
+        let addons = addons_res?;
+        let library = lib_res?;
+        let addon_count = addons.len();
+        let active_lib_count = library.iter().filter(|i| i.is_active()).count();
+        self.api.clear_cache();
+        self.update_content(|s| {
+            s.credentials = creds;
+            s.addons = addons;
+            s.library = library;
+            s.loading = false;
+            s.status = format!("Synced {addon_count} addons & {active_lib_count} library items");
+        });
+        self.persist_current_state();
+        Ok(())
+    }
+
     async fn logout(&self) -> Result<()> {
+        let prev_creds = self.state.read().credentials.clone();
         self.update_status(|s| {
             s.loading = true;
             s.status = "Signing out...".to_string();
             s.error = None;
         });
+        if prev_creds.auth_key.is_some() {
+            if let Err(err) = self.api.logout(&prev_creds).await {
+                warn!("server-side logout failed (continuing local sign-out): {:#}", err);
+            }
+        }
         self.api.clear_cache();
         self.update_content(|s| {
             s.credentials = StremioCredentials::default();
+            s.library.clear();
             s.status = "Signed out".to_string();
             s.loading = false;
         });
@@ -781,12 +942,14 @@ impl AppStore {
     }
 
     async fn toggle_library_item(&self, meta: MetaDetail) -> Result<()> {
+        let now = now_iso8601_utc();
         let (updated_item, added, creds) = {
             let mut state = self.state.write();
             let creds = state.credentials.clone();
             if let Some(existing) = state.library.iter_mut().find(|i| i.id == meta.id) {
                 existing.removed = !existing.removed;
                 existing.temp = false;
+                existing.mtime = Some(now);
                 let now_added = !existing.removed;
                 (existing.clone(), now_added, creds)
             } else {
@@ -808,6 +971,147 @@ impl AppStore {
         if creds.auth_key.is_some() {
             if let Err(err) = self.api.save_library_item(&creds, &updated_item).await {
                 warn!("failed to sync library change to Stremio API: {:#}", err);
+            }
+        }
+        Ok(())
+    }
+
+    async fn toggle_watched(&self, meta: MetaDetail) -> Result<()> {
+        let now = now_iso8601_utc();
+        let (updated_item, now_watched, creds) = {
+            let mut state = self.state.write();
+            let creds = state.credentials.clone();
+            if let Some(existing) = state.library.iter_mut().find(|i| i.id == meta.id) {
+                let target_watched = !existing.is_watched();
+                if target_watched {
+                    existing.state.times_watched = existing.state.times_watched.max(1);
+                    existing.state.flagged_watched = 1;
+                    existing.state.last_watched = Some(now.clone());
+                    if existing.state.duration > 0 {
+                        existing.state.time_offset = existing.state.duration;
+                    }
+                } else {
+                    existing.state.times_watched = 0;
+                    existing.state.flagged_watched = 0;
+                    existing.state.time_offset = 0;
+                }
+                existing.mtime = Some(now);
+                (existing.clone(), target_watched, creds)
+            } else {
+                let mut item = LibraryItem::from_meta(&meta);
+                item.state.times_watched = 1;
+                item.state.flagged_watched = 1;
+                item.state.last_watched = Some(now);
+                state.library.insert(0, item.clone());
+                (item, true, creds)
+            }
+        };
+
+        self.update_content(|s| {
+            s.status = if now_watched {
+                format!("Marked \"{}\" as watched", updated_item.name)
+            } else {
+                format!("Marked \"{}\" as unwatched", updated_item.name)
+            };
+        });
+        self.persist_current_state();
+
+        if creds.auth_key.is_some() {
+            if let Err(err) = self.api.save_library_item(&creds, &updated_item).await {
+                warn!("failed to sync watched state to Stremio API: {:#}", err);
+            }
+        }
+        Ok(())
+    }
+
+    async fn record_playback_progress(
+        &self,
+        meta: MetaDetail,
+        video_id: Option<String>,
+        position_seconds: f64,
+        duration_seconds: f64,
+    ) -> Result<()> {
+        if duration_seconds <= 1.0 || position_seconds < 0.0 {
+            return Ok(());
+        }
+        let now = now_iso8601_utc();
+        let pos_ms = (position_seconds.min(duration_seconds) * 1000.0).round() as u64;
+        let dur_ms = (duration_seconds * 1000.0).round() as u64;
+        let completed = (pos_ms as f64 / dur_ms.max(1) as f64) >= 0.90;
+
+        let (updated_item, creds) = {
+            let mut state = self.state.write();
+            let creds = state.credentials.clone();
+            if let Some(existing) = state.library.iter_mut().find(|i| i.id == meta.id) {
+                let delta_ms = pos_ms.saturating_sub(existing.state.time_offset).min(30_000);
+                existing.state.time_offset = pos_ms;
+                existing.state.duration = dur_ms;
+                existing.state.time_watched = existing.state.time_watched.saturating_add(delta_ms);
+                existing.state.overall_time_watched = existing
+                    .state
+                    .overall_time_watched
+                    .saturating_add(delta_ms);
+                existing.state.last_watched = Some(now.clone());
+                if let Some(vid) = video_id {
+                    existing.state.video_id = Some(vid);
+                }
+                if completed {
+                    existing.state.flagged_watched = 1;
+                    existing.state.times_watched = existing.state.times_watched.max(1);
+                }
+                existing.removed = false;
+                existing.temp = false;
+                existing.mtime = Some(now);
+                (existing.clone(), creds)
+            } else {
+                let mut item = LibraryItem::from_meta(&meta);
+                item.state.time_offset = pos_ms;
+                item.state.duration = dur_ms;
+                item.state.time_watched = pos_ms.min(30_000);
+                item.state.overall_time_watched = pos_ms.min(30_000);
+                item.state.last_watched = Some(now);
+                item.state.video_id = video_id;
+                if completed {
+                    item.state.flagged_watched = 1;
+                    item.state.times_watched = 1;
+                }
+                state.library.insert(0, item.clone());
+                (item, creds)
+            }
+        };
+
+        self.persist_current_state();
+        if creds.auth_key.is_some() {
+            if let Err(err) = self.api.save_library_item(&creds, &updated_item).await {
+                warn!("failed to sync watch progress to Stremio API: {:#}", err);
+            }
+        }
+        Ok(())
+    }
+
+    async fn clear_progress(&self, meta_id: String) -> Result<()> {
+        let now = now_iso8601_utc();
+        let (updated_item, creds) = {
+            let mut state = self.state.write();
+            let creds = state.credentials.clone();
+            let item = state.library.iter_mut().find(|i| i.id == meta_id).map(|it| {
+                it.state.time_offset = 0;
+                it.state.flagged_watched = 0;
+                it.state.times_watched = 0;
+                it.mtime = Some(now);
+                it.clone()
+            });
+            (item, creds)
+        };
+        if let Some(item) = updated_item {
+            self.update_content(|s| {
+                s.status = format!("Cleared watch progress for \"{}\"", item.name);
+            });
+            self.persist_current_state();
+            if creds.auth_key.is_some() {
+                if let Err(err) = self.api.save_library_item(&creds, &item).await {
+                    warn!("failed to sync cleared progress to Stremio API: {:#}", err);
+                }
             }
         }
         Ok(())
@@ -1054,6 +1358,15 @@ impl AppStore {
             s.status = "Addon installed".to_string();
         });
         self.persist_current_state();
+        let (creds, addons) = {
+            let state = self.state.read();
+            (state.credentials.clone(), state.addons.clone())
+        };
+        if creds.auth_key.is_some() {
+            if let Err(err) = self.api.save_addon_collection(&creds, &addons).await {
+                warn!("failed to sync installed addon to Stremio account: {:#}", err);
+            }
+        }
         self.load_board().await?;
         Ok(())
     }
@@ -1065,6 +1378,15 @@ impl AppStore {
             s.status = "Addon removed".to_string();
         });
         self.persist_current_state();
+        let (creds, addons) = {
+            let state = self.state.read();
+            (state.credentials.clone(), state.addons.clone())
+        };
+        if creds.auth_key.is_some() {
+            if let Err(err) = self.api.save_addon_collection(&creds, &addons).await {
+                warn!("failed to sync removed addon to Stremio account: {:#}", err);
+            }
+        }
         Ok(())
     }
 }
@@ -1199,5 +1521,52 @@ mod tests {
             state.available_discover_genres(),
             vec!["Action", "Sci-Fi", "Drama"]
         );
+    }
+
+    #[tokio::test]
+    async fn record_playback_progress_and_toggle_watched_update_resume_and_stats() {
+        let dir =
+            std::env::temp_dir().join(format!("stremio-rs-watch-test-{}", std::process::id()));
+        let path = dir.join("state.json");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let store = AppStore::with_storage_path(tokio::runtime::Handle::current(), path)
+            .expect("store should initialize");
+        let meta = MetaDetail {
+            id: "tt1160419".to_string(),
+            r#type: Some("movie".to_string()),
+            name: "Dune".to_string(),
+            poster: None,
+            background: None,
+            logo: None,
+            description: None,
+            release_info: Some("2021".to_string()),
+            imdb_rating: Some("8.0".to_string()),
+            runtime: Some("155 min".to_string()),
+            genres: vec!["Sci-Fi".to_string()],
+            trailers: vec![],
+            videos: vec![],
+        };
+
+        store
+            .record_playback_progress(meta.clone(), None, 600.0, 9300.0)
+            .await
+            .unwrap();
+        let snap = store.snapshot();
+        assert!(snap.is_in_library("tt1160419"));
+        assert!(!snap.is_watched("tt1160419"));
+        assert_eq!(snap.resume_position_seconds("tt1160419", None), Some(600.0));
+
+        store.toggle_watched(meta.clone()).await.unwrap();
+        let snap2 = store.snapshot();
+        assert!(snap2.is_watched("tt1160419"));
+        assert_eq!(snap2.watched_count(), 1);
+
+        store.clear_progress("tt1160419".to_string()).await.unwrap();
+        let snap3 = store.snapshot();
+        assert!(!snap3.is_watched("tt1160419"));
+        assert_eq!(snap3.resume_position_seconds("tt1160419", None), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

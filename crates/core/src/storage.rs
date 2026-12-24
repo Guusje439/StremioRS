@@ -154,6 +154,7 @@ mod tests {
             credentials: StremioCredentials {
                 auth_key: Some("secret-token".to_string()),
                 email: Some("user@example.com".to_string()),
+                profile: None,
             },
             addons: vec![AddonTransport::new(
                 "https://v3-cinemeta.strem.io/manifest.json",

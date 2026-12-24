@@ -24,10 +24,68 @@ struct CacheEntry<T> {
     expires_at: Instant,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StremioUserProfile {
+    #[serde(default, rename = "_id", alias = "id")]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub fullname: Option<String>,
+    #[serde(default)]
+    pub avatar: Option<String>,
+    #[serde(default)]
+    pub date_registered: Option<String>,
+    #[serde(default)]
+    pub last_modified: Option<String>,
+    #[serde(default)]
+    pub trakt_connected: bool,
+}
+
+impl StremioUserProfile {
+    pub fn display_name(&self) -> &str {
+        self.fullname
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.email
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("Stremio User")
+    }
+
+    pub fn initials(&self) -> String {
+        let name = self.display_name();
+        let mut chars = name
+            .split(|c: char| c.is_whitespace() || c == '@' || c == '.' || c == '_' || c == '-')
+            .filter_map(|part| part.chars().next())
+            .take(2)
+            .collect::<String>();
+        if chars.is_empty() {
+            chars.push('S');
+        }
+        chars.to_uppercase()
+    }
+
+    pub fn member_since_date(&self) -> Option<&str> {
+        self.date_registered
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| s.len() >= 10)
+            .map(|s| &s[..10])
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct StremioCredentials {
     pub auth_key: Option<String>,
     pub email: Option<String>,
+    #[serde(default)]
+    pub profile: Option<StremioUserProfile>,
 }
 
 #[derive(Debug, Clone)]
@@ -81,8 +139,77 @@ struct LoginResult {
 
 #[derive(Debug, Deserialize)]
 struct LoginUser {
+    #[serde(default, rename = "_id", alias = "id")]
+    id: Option<String>,
     #[serde(default)]
     email: Option<String>,
+    #[serde(default)]
+    fullname: Option<String>,
+    #[serde(default)]
+    avatar: Option<String>,
+    #[serde(default, rename = "dateRegistered")]
+    date_registered: Option<String>,
+    #[serde(default, rename = "lastModified")]
+    last_modified: Option<String>,
+    #[serde(default)]
+    trakt: Option<Value>,
+}
+
+impl LoginUser {
+    fn into_profile(self, fallback_email: Option<&str>) -> StremioUserProfile {
+        let trakt_connected = self
+            .trakt
+            .as_ref()
+            .map(|v| !v.is_null() && v.as_object().map(|o| !o.is_empty()).unwrap_or(true))
+            .unwrap_or(false);
+        StremioUserProfile {
+            id: self.id,
+            email: self.email.or_else(|| fallback_email.map(str::to_string)),
+            fullname: self.fullname,
+            avatar: self.avatar,
+            date_registered: self.date_registered,
+            last_modified: self.last_modified,
+            trakt_connected,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct AuthOnlyRequest<'a> {
+    #[serde(rename = "type")]
+    typ: &'a str,
+    #[serde(rename = "authKey")]
+    auth_key: &'a str,
+}
+
+#[derive(Debug, Deserialize)]
+struct GetUserResponse {
+    #[serde(default)]
+    result: Option<LoginUser>,
+    #[serde(default)]
+    error: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BasicApiResponse {
+    #[serde(default)]
+    error: Option<Value>,
+}
+
+#[derive(Debug, Serialize)]
+struct AddonCollectionSetRequest<'a> {
+    #[serde(rename = "type")]
+    typ: &'a str,
+    #[serde(rename = "authKey")]
+    auth_key: &'a str,
+    addons: Vec<AddonCollectionSetItem<'a>>,
+}
+
+#[derive(Debug, Serialize)]
+struct AddonCollectionSetItem<'a> {
+    #[serde(rename = "transportUrl")]
+    transport_url: &'a str,
+    manifest: &'a AddonManifest,
 }
 
 #[derive(Debug, Serialize)]
@@ -203,13 +330,133 @@ impl StremioApiClient {
             return Err(anyhow!(format_api_error(&err)));
         }
         let result = resp.result.ok_or_else(|| anyhow!("missing login result"))?;
+        let profile = result.user.map(|u| u.into_profile(Some(email)));
+        let resolved_email = profile
+            .as_ref()
+            .and_then(|p| p.email.clone())
+            .or_else(|| Some(email.to_string()));
         Ok(StremioCredentials {
             auth_key: Some(result.auth_key),
-            email: result
-                .user
-                .and_then(|u| u.email)
-                .or_else(|| Some(email.to_string())),
+            email: resolved_email,
+            profile,
         })
+    }
+
+    pub async fn register(&self, email: &str, password: &str) -> Result<StremioCredentials> {
+        let body = LoginRequest {
+            email,
+            password,
+            typ: "Register",
+        };
+        let resp: LoginResponse = self
+            .http
+            .post(format!("{}/api/register", self.base_url))
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        if let Some(err) = resp.error {
+            return Err(anyhow!(format_api_error(&err)));
+        }
+        let result = resp
+            .result
+            .ok_or_else(|| anyhow!("missing register result"))?;
+        let profile = result.user.map(|u| u.into_profile(Some(email)));
+        let resolved_email = profile
+            .as_ref()
+            .and_then(|p| p.email.clone())
+            .or_else(|| Some(email.to_string()));
+        Ok(StremioCredentials {
+            auth_key: Some(result.auth_key),
+            email: resolved_email,
+            profile,
+        })
+    }
+
+    pub async fn fetch_user_profile(
+        &self,
+        creds: &StremioCredentials,
+    ) -> Result<Option<StremioUserProfile>> {
+        let Some(auth_key) = creds.auth_key.as_deref() else {
+            return Ok(None);
+        };
+        let body = AuthOnlyRequest {
+            typ: "GetUser",
+            auth_key,
+        };
+        let resp: GetUserResponse = self
+            .http
+            .post(format!("{}/api/getUser", self.base_url))
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        if let Some(err) = resp.error {
+            return Err(anyhow!(format_api_error(&err)));
+        }
+        Ok(resp.result.map(|u| u.into_profile(creds.email.as_deref())))
+    }
+
+    pub async fn logout(&self, creds: &StremioCredentials) -> Result<()> {
+        let Some(auth_key) = creds.auth_key.as_deref() else {
+            return Ok(());
+        };
+        let body = AuthOnlyRequest {
+            typ: "Logout",
+            auth_key,
+        };
+        let resp: BasicApiResponse = self
+            .http
+            .post(format!("{}/api/logout", self.base_url))
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        if let Some(err) = resp.error {
+            return Err(anyhow!(format_api_error(&err)));
+        }
+        Ok(())
+    }
+
+    pub async fn save_addon_collection(
+        &self,
+        creds: &StremioCredentials,
+        addons: &[AddonTransport],
+    ) -> Result<()> {
+        let Some(auth_key) = creds.auth_key.as_deref() else {
+            return Ok(());
+        };
+        let items = addons
+            .iter()
+            .map(|a| AddonCollectionSetItem {
+                transport_url: &a.manifest_url,
+                manifest: &a.manifest,
+            })
+            .collect();
+        let body = AddonCollectionSetRequest {
+            typ: "AddonCollectionSet",
+            auth_key,
+            addons: items,
+        };
+        let resp: BasicApiResponse = self
+            .http
+            .post(format!("{}/api/addonCollectionSet", self.base_url))
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        if let Some(err) = resp.error {
+            return Err(anyhow!(format_api_error(&err)));
+        }
+        Ok(())
     }
 
     pub async fn fetch_addon_collection(
@@ -621,5 +868,25 @@ mod tests {
         assert!(client.addon_supports(&addon, "stream", Some("movie"), Some("tt123")));
         assert!(!client.addon_supports(&addon, "stream", Some("series"), Some("tt123")));
         assert!(!client.addon_supports(&addon, "stream", Some("movie"), Some("kitsu:1")));
+    }
+
+    #[test]
+    fn get_user_response_parses_profile_and_trakt() {
+        let json = r#"{
+            "result": {
+                "_id": "5f9a1234",
+                "email": "neo@matrix.io",
+                "fullname": "Thomas Anderson",
+                "avatar": "https://example.com/neo.png",
+                "dateRegistered": "2023-05-14T10:00:00.000Z",
+                "trakt": { "access_token": "abc" }
+            }
+        }"#;
+        let parsed: GetUserResponse = serde_json::from_str(json).unwrap();
+        let profile = parsed.result.unwrap().into_profile(None);
+        assert_eq!(profile.display_name(), "Thomas Anderson");
+        assert_eq!(profile.initials(), "TA");
+        assert_eq!(profile.member_since_date(), Some("2023-05-14"));
+        assert!(profile.trakt_connected);
     }
 }
