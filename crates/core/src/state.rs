@@ -716,7 +716,10 @@ impl AppStore {
         });
         if prev_creds.auth_key.is_some() {
             if let Err(err) = self.api.logout(&prev_creds).await {
-                warn!("server-side logout failed (continuing local sign-out): {:#}", err);
+                warn!(
+                    "server-side logout failed (continuing local sign-out): {:#}",
+                    err
+                );
             }
         }
         self.api.clear_cache();
@@ -1043,14 +1046,14 @@ impl AppStore {
             let mut state = self.state.write();
             let creds = state.credentials.clone();
             if let Some(existing) = state.library.iter_mut().find(|i| i.id == meta.id) {
-                let delta_ms = pos_ms.saturating_sub(existing.state.time_offset).min(30_000);
+                let delta_ms = pos_ms
+                    .saturating_sub(existing.state.time_offset)
+                    .min(30_000);
                 existing.state.time_offset = pos_ms;
                 existing.state.duration = dur_ms;
                 existing.state.time_watched = existing.state.time_watched.saturating_add(delta_ms);
-                existing.state.overall_time_watched = existing
-                    .state
-                    .overall_time_watched
-                    .saturating_add(delta_ms);
+                existing.state.overall_time_watched =
+                    existing.state.overall_time_watched.saturating_add(delta_ms);
                 existing.state.last_watched = Some(now.clone());
                 if let Some(vid) = video_id {
                     existing.state.video_id = Some(vid);
@@ -1094,13 +1097,17 @@ impl AppStore {
         let (updated_item, creds) = {
             let mut state = self.state.write();
             let creds = state.credentials.clone();
-            let item = state.library.iter_mut().find(|i| i.id == meta_id).map(|it| {
-                it.state.time_offset = 0;
-                it.state.flagged_watched = 0;
-                it.state.times_watched = 0;
-                it.mtime = Some(now);
-                it.clone()
-            });
+            let item = state
+                .library
+                .iter_mut()
+                .find(|i| i.id == meta_id)
+                .map(|it| {
+                    it.state.time_offset = 0;
+                    it.state.flagged_watched = 0;
+                    it.state.times_watched = 0;
+                    it.mtime = Some(now);
+                    it.clone()
+                });
             (item, creds)
         };
         if let Some(item) = updated_item {
@@ -1364,7 +1371,10 @@ impl AppStore {
         };
         if creds.auth_key.is_some() {
             if let Err(err) = self.api.save_addon_collection(&creds, &addons).await {
-                warn!("failed to sync installed addon to Stremio account: {:#}", err);
+                warn!(
+                    "failed to sync installed addon to Stremio account: {:#}",
+                    err
+                );
             }
         }
         self.load_board().await?;

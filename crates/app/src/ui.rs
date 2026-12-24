@@ -3237,17 +3237,23 @@ fn build_settings_page(
         let id_col = mxc::StackPanel::new()?;
         id_col.SetSpacing(3.0)?;
         id_col.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
-        id_col
-            .Children()?
-            .Append(&styled_text(&display_name, 16.0, TEXT_PRIMARY, Some(FONT_SEMIBOLD))?)?;
+        id_col.Children()?.Append(&styled_text(
+            &display_name,
+            16.0,
+            TEXT_PRIMARY,
+            Some(FONT_SEMIBOLD),
+        )?)?;
 
         let mut meta_parts = vec![email.clone()];
         if let Some(since) = profile.and_then(|p| p.member_since_date()) {
             meta_parts.push(format!("Member since {since}"));
         }
-        id_col
-            .Children()?
-            .Append(&styled_text(&meta_parts.join("  •  "), 12.0, TEXT_MUTED, None)?)?;
+        id_col.Children()?.Append(&styled_text(
+            &meta_parts.join("  •  "),
+            12.0,
+            TEXT_MUTED,
+            None,
+        )?)?;
 
         let badge_row = mxc::StackPanel::new()?;
         badge_row.SetOrientation(mxc::Orientation::Horizontal)?;
@@ -3294,7 +3300,10 @@ fn build_settings_page(
         };
         let stat_items = [
             (state.addons.len().to_string(), "Synced Addons"),
-            (state.active_library_items().len().to_string(), "Library Items"),
+            (
+                state.active_library_items().len().to_string(),
+                "Library Items",
+            ),
             (state.watched_count().to_string(), "Watched Titles"),
             (watch_label, "Watch Time"),
         ];
