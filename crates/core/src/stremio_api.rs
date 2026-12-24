@@ -1,7 +1,7 @@
 use crate::addon::{AddonCatalog, AddonManifest, AddonResource, AddonTransport};
 use crate::catalog::{Catalog, CatalogItem};
 use crate::library::LibraryItem;
-use crate::meta::{MetaDetail, Stream};
+use crate::meta::{MetaDetail, Stream, Subtitle};
 use anyhow::{anyhow, Context, Result};
 use parking_lot::RwLock;
 use reqwest::Client;
@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use url::Url;
 
 const DEFAULT_ADDON: &str = "https://v3-cinemeta.strem.io/manifest.json";
+const OPENSUBTITLES_ADDON: &str = "https://opensubtitles-v3.strem.io/";
 const MAX_CACHE_ENTRIES: usize = 128;
 const CATALOG_CACHE_TTL: Duration = Duration::from_secs(120);
 const META_CACHE_TTL: Duration = Duration::from_secs(300);
@@ -111,6 +112,12 @@ struct MetaResponse {
 struct StreamsResponse {
     #[serde(default)]
     streams: Vec<Stream>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SubtitlesResponse {
+    #[serde(default)]
+    subtitles: Vec<Subtitle>,
 }
 
 #[derive(Debug, Serialize)]
@@ -660,6 +667,35 @@ impl StremioApiClient {
         )?;
         let resp: StreamsResponse = self.get_json(&url).await?;
         Ok(resp.streams)
+    }
+
+    pub async fn fetch_subtitles(
+        &self,
+        addon: &AddonTransport,
+        r#type: &str,
+        id: &str,
+    ) -> Result<Vec<Subtitle>> {
+        let base = addon_base_url(&addon.manifest_url)?;
+        let url = join_base(
+            &base,
+            &format!("subtitles/{}/{}.json", r#type, urlencoding(id)),
+        )?;
+        let resp: SubtitlesResponse = self.get_json(&url).await?;
+        Ok(resp.subtitles)
+    }
+
+    pub async fn fetch_opensubtitles_fallback(
+        &self,
+        r#type: &str,
+        id: &str,
+    ) -> Result<Vec<Subtitle>> {
+        let base = Url::parse(OPENSUBTITLES_ADDON)?;
+        let url = join_base(
+            &base,
+            &format!("subtitles/{}/{}.json", r#type, urlencoding(id)),
+        )?;
+        let resp: SubtitlesResponse = self.get_json(&url).await?;
+        Ok(resp.subtitles)
     }
 
     pub fn addon_supports(

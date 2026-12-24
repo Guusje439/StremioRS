@@ -1,7 +1,7 @@
 use crate::addon::AddonTransport;
 use crate::catalog::{Catalog, CatalogItem};
 use crate::library::{now_iso8601_utc, LibraryItem};
-use crate::meta::{parse_stremio_protocol_uri, MetaDetail, Stream};
+use crate::meta::{parse_stremio_protocol_uri, MetaDetail, Stream, Subtitle};
 use crate::storage::{default_state_path, load_state, save_state, AppPreferences, PersistedState};
 use crate::stremio_api::{StremioApiClient, StremioCredentials};
 use anyhow::Result;
@@ -34,6 +34,7 @@ pub struct AppState {
     pub selected_season: Option<i32>,
     pub selected_video_id: Option<String>,
     pub selected_streams: Vec<Stream>,
+    pub selected_subtitles: Vec<Subtitle>,
     pub active_stream: Option<Stream>,
     pub library: Vec<LibraryItem>,
     pub search_query: String,
@@ -63,6 +64,7 @@ impl Default for AppState {
             selected_season: None,
             selected_video_id: None,
             selected_streams: Vec::new(),
+            selected_subtitles: Vec::new(),
             active_stream: None,
             library: Vec::new(),
             search_query: String::new(),
@@ -1205,6 +1207,7 @@ impl AppStore {
             s.status = "Loading details...".to_string();
             s.error = None;
             s.selected_streams.clear();
+            s.selected_subtitles.clear();
             s.active_stream = None;
             s.selected_season = None;
             s.selected_video_id = None;
@@ -1266,6 +1269,7 @@ impl AppStore {
         self.update_content(|s| {
             s.selected_season = Some(season);
             s.selected_streams.clear();
+            s.selected_subtitles.clear();
             s.active_stream = None;
             s.selected_video_id = next_episode.as_ref().map(|(_, id)| id.clone());
         });
@@ -1280,6 +1284,7 @@ impl AppStore {
         self.update_content(|s| {
             s.selected_video_id = Some(video_id.clone());
             s.selected_streams.clear();
+            s.selected_subtitles.clear();
             s.active_stream = None;
         });
         self.load_streams(r#type, video_id).await
@@ -1293,22 +1298,47 @@ impl AppStore {
         });
         let addons = self.state.read().addons.clone();
         let mut join_set = JoinSet::new();
+        let mut sub_set = JoinSet::new();
         let mut order = 0usize;
+        let mut sub_order = 0usize;
+        let t = Some(r#type.as_str());
+        let tid = Some(id.as_str());
         for addon in addons {
-            if !self
-                .api
-                .addon_supports(&addon, "stream", Some(r#type.as_str()), Some(id.as_str()))
-            {
-                continue;
+            if self.api.addon_supports(&addon, "stream", t, tid) {
+                let api = self.api.clone();
+                let addon_clone = addon.clone();
+                let media_type = r#type.clone();
+                let target_id = id.clone();
+                let idx = order;
+                order += 1;
+                join_set.spawn(async move {
+                    let res = api
+                        .fetch_streams(&addon_clone, &media_type, &target_id)
+                        .await;
+                    (idx, addon_clone.manifest.name, res)
+                });
             }
+            if self.api.addon_supports(&addon, "subtitles", t, tid) {
+                let api = self.api.clone();
+                let media_type = r#type.clone();
+                let target_id = id.clone();
+                let idx = sub_order;
+                sub_order += 1;
+                sub_set.spawn(async move {
+                    let res = api.fetch_subtitles(&addon, &media_type, &target_id).await;
+                    (idx, addon.manifest.name, res)
+                });
+            }
+        }
+        if sub_order == 0 && id.starts_with("tt") {
             let api = self.api.clone();
             let media_type = r#type.clone();
             let target_id = id.clone();
-            let idx = order;
-            order += 1;
-            join_set.spawn(async move {
-                let res = api.fetch_streams(&addon, &media_type, &target_id).await;
-                (idx, addon.manifest.name, res)
+            sub_set.spawn(async move {
+                let res = api
+                    .fetch_opensubtitles_fallback(&media_type, &target_id)
+                    .await;
+                (0usize, "OpenSubtitles".to_string(), res)
             });
         }
 
@@ -1331,8 +1361,28 @@ impl AppStore {
         ordered.sort_by_key(|(idx, _)| *idx);
         let streams: Vec<Stream> = ordered.into_iter().flat_map(|(_, s)| s).collect();
 
+        let mut ordered_subs: Vec<(usize, Vec<Subtitle>)> = Vec::new();
+        while let Some(joined) = sub_set.join_next().await {
+            if let Ok((idx, addon_name, res)) = joined {
+                match res {
+                    Ok(mut subs) => {
+                        for sub in &mut subs {
+                            if sub.addon_name.is_none() {
+                                sub.addon_name = Some(addon_name.clone());
+                            }
+                        }
+                        ordered_subs.push((idx, subs));
+                    }
+                    Err(e) => warn!("subtitle fetch failed on {addon_name}: {:#}", e),
+                }
+            }
+        }
+        ordered_subs.sort_by_key(|(idx, _)| *idx);
+        let subtitles: Vec<Subtitle> = ordered_subs.into_iter().flat_map(|(_, s)| s).collect();
+
         self.update_content(|s| {
             s.selected_streams = streams;
+            s.selected_subtitles = subtitles;
             s.loading = false;
             s.status = if s.selected_streams.is_empty() {
                 "No streams found. Install a stream addon.".to_string()

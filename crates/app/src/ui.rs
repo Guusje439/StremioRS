@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use stremio_core_rs::addon::AddonResource;
 use stremio_core_rs::{
-    AppAction, AppState, AppStore, CatalogItem, LibraryItem, MetaDetail, Stream, View,
+    AppAction, AppState, AppStore, CatalogItem, LibraryItem, MetaDetail, Stream, Subtitle, View,
 };
 use windows::core::{implement, IInspectable, Interface, Result, HSTRING};
 use windows::Foundation::TypedEventHandler;
@@ -2833,6 +2833,34 @@ fn build_player_page(
     let _ = vol_slider.ValueChanged(&vol_handler);
     right_row.Children()?.Append(&vol_slider)?;
 
+    // Native Windows 11 WinUI 3 Audio Language MenuFlyout picker
+    let audio_btn = fluent_icon_button(
+        mxc::Symbol::Audio,
+        36.0,
+        "Audio language",
+        "Audio language",
+    )?;
+    let audio_handler = mux::RoutedEventHandler::new(move |sender, _a| {
+        if let Some(btn) = sender.as_ref().and_then(|s| s.cast::<mxc::Button>().ok()) {
+            let _ = show_audio_language_flyout(&btn);
+        }
+        Ok(())
+    });
+    audio_btn.Click(&audio_handler)?;
+    right_row.Children()?.Append(&audio_btn)?;
+
+    // Native Windows 11 WinUI 3 Subtitles / Closed Captions MenuFlyout picker
+    let sub_btn = fluent_icon_button(mxc::Symbol::ClosedCaption, 36.0, "Subtitles", "Subtitles")?;
+    let online_subs = state.selected_subtitles.clone();
+    let sub_handler = mux::RoutedEventHandler::new(move |sender, _a| {
+        if let Some(btn) = sender.as_ref().and_then(|s| s.cast::<mxc::Button>().ok()) {
+            let _ = show_subtitles_flyout(&btn, &online_subs);
+        }
+        Ok(())
+    });
+    sub_btn.Click(&sub_handler)?;
+    right_row.Children()?.Append(&sub_btn)?;
+
     if let Some(uri) = launch_uri {
         let ext_btn = fluent_icon_button(
             mxc::Symbol::OpenWith,
@@ -3003,6 +3031,111 @@ fn tick_player_ui() {
             }
         }
     });
+}
+
+fn show_audio_language_flyout(anchor: &mxc::Button) -> Result<()> {
+    let flyout = mxc::MenuFlyout::new()?;
+    let _ = flyout.SetPlacement(mxc::Primitives::FlyoutPlacementMode::Top);
+    let items = flyout.Items()?;
+
+    let tracks = player::audio_tracks();
+    if tracks.is_empty() {
+        let empty = mxc::MenuFlyoutItem::new()?;
+        empty.SetText(&h("No audio tracks available yet"))?;
+        empty.SetIsEnabled(false)?;
+        items.Append(&empty.cast::<mxc::MenuFlyoutItemBase>()?)?;
+    } else {
+        for track in tracks {
+            let item = mxc::ToggleMenuFlyoutItem::new()?;
+            item.SetText(&h(&track.label))?;
+            item.SetIsChecked(track.selected)?;
+            let id = track.id;
+            let handler = mux::RoutedEventHandler::new(move |_s, _a| {
+                player::select_audio_track(id);
+                Ok(())
+            });
+            item.Click(&handler)?;
+            items.Append(&item.cast::<mxc::MenuFlyoutItemBase>()?)?;
+        }
+    }
+
+    let _ = flyout.ShowAt(&anchor.cast::<mux::FrameworkElement>()?);
+    Ok(())
+}
+
+fn show_subtitles_flyout(anchor: &mxc::Button, online_subs: &[Subtitle]) -> Result<()> {
+    let flyout = mxc::MenuFlyout::new()?;
+    let _ = flyout.SetPlacement(mxc::Primitives::FlyoutPlacementMode::Top);
+    let items = flyout.Items()?;
+
+    let tracks = player::subtitle_tracks();
+    let any_active = tracks.iter().any(|t| t.selected);
+
+    let off_item = mxc::ToggleMenuFlyoutItem::new()?;
+    off_item.SetText(&h("Off"))?;
+    off_item.SetIsChecked(!any_active)?;
+    let off_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+        player::select_subtitle_track(None);
+        Ok(())
+    });
+    off_item.Click(&off_handler)?;
+    items.Append(&off_item.cast::<mxc::MenuFlyoutItemBase>()?)?;
+
+    for track in &tracks {
+        let item = mxc::ToggleMenuFlyoutItem::new()?;
+        item.SetText(&h(&track.label))?;
+        item.SetIsChecked(track.selected)?;
+        let id = track.id;
+        let handler = mux::RoutedEventHandler::new(move |_s, _a| {
+            player::select_subtitle_track(Some(id));
+            Ok(())
+        });
+        item.Click(&handler)?;
+        items.Append(&item.cast::<mxc::MenuFlyoutItemBase>()?)?;
+    }
+
+    if !online_subs.is_empty() {
+        let sep = mxc::MenuFlyoutSeparator::new()?;
+        items.Append(&sep.cast::<mxc::MenuFlyoutItemBase>()?)?;
+
+        let mut per_lang: HashMap<String, usize> = HashMap::new();
+        let mut added = 0usize;
+        for sub in online_subs {
+            if sub.url.trim().is_empty() {
+                continue;
+            }
+            let lang_key = sub.lang.trim().to_ascii_lowercase();
+            let count = per_lang.entry(lang_key).or_insert(0);
+            if *count >= 2 {
+                continue;
+            }
+            *count += 1;
+            let base_label = sub.display_label();
+            let label = if *count > 1 {
+                format!("{base_label} #{}", *count)
+            } else {
+                base_label
+            };
+            let item = mxc::MenuFlyoutItem::new()?;
+            item.SetText(&h(&label))?;
+            let url = sub.url.clone();
+            let lang = sub.lang.clone();
+            let title = label.clone();
+            let handler = mux::RoutedEventHandler::new(move |_s, _a| {
+                player::add_external_subtitle(&url, &title, &lang);
+                Ok(())
+            });
+            item.Click(&handler)?;
+            items.Append(&item.cast::<mxc::MenuFlyoutItemBase>()?)?;
+            added += 1;
+            if added >= 24 {
+                break;
+            }
+        }
+    }
+
+    let _ = flyout.ShowAt(&anchor.cast::<mux::FrameworkElement>()?);
+    Ok(())
 }
 
 fn set_slider_value(slider: &mxc::Slider, value: f64) -> Result<()> {

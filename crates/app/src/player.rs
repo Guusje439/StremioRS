@@ -1,4 +1,5 @@
 use crate::dx12::Dx12SwapChain;
+pub use crate::mpv::MediaTrack;
 use crate::mpv::MpvPlayer;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -449,6 +450,53 @@ pub fn update_viewport(width: f64, height: f64, scale_x: f32, scale_y: f32) {
                     let _ = player.dx12.swap_chain.SetMatrixTransform(&matrix);
                 }
             }
+        }
+    });
+}
+
+pub fn audio_tracks() -> Vec<MediaTrack> {
+    NATIVE_PLAYER.with(|slot| {
+        let guard = slot.borrow();
+        match guard.as_ref() {
+            Some(ActivePlayer::Mpv(mpv)) => mpv.audio_tracks(),
+            _ => Vec::new(),
+        }
+    })
+}
+
+pub fn subtitle_tracks() -> Vec<MediaTrack> {
+    NATIVE_PLAYER.with(|slot| {
+        let guard = slot.borrow();
+        match guard.as_ref() {
+            Some(ActivePlayer::Mpv(mpv)) => mpv.subtitle_tracks(),
+            _ => Vec::new(),
+        }
+    })
+}
+
+pub fn select_audio_track(track_id: i64) {
+    NATIVE_PLAYER.with(|slot| {
+        let guard = slot.borrow();
+        if let Some(ActivePlayer::Mpv(mpv)) = guard.as_ref() {
+            mpv.select_audio_track(track_id);
+        }
+    });
+}
+
+pub fn select_subtitle_track(track_id: Option<i64>) {
+    NATIVE_PLAYER.with(|slot| {
+        let guard = slot.borrow();
+        if let Some(ActivePlayer::Mpv(mpv)) = guard.as_ref() {
+            mpv.select_subtitle_track(track_id);
+        }
+    });
+}
+
+pub fn add_external_subtitle(url: &str, title: &str, lang: &str) {
+    NATIVE_PLAYER.with(|slot| {
+        let guard = slot.borrow();
+        if let Some(ActivePlayer::Mpv(mpv)) = guard.as_ref() {
+            mpv.add_external_subtitle(url, title, lang);
         }
     });
 }

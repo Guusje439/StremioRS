@@ -1,6 +1,7 @@
-use std::ffi::{c_char, c_double, c_int, c_void, CString};
+use std::ffi::{c_char, c_double, c_int, c_void, CStr, CString};
 use std::path::PathBuf;
 use std::sync::Once;
+use stremio_core_rs::display_language_name;
 use windows::core::{Error, PCWSTR};
 use windows::Win32::Foundation::{E_FAIL, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetStockObject, BLACK_BRUSH, HBRUSH};
@@ -21,6 +22,13 @@ const MPV_FORMAT_DOUBLE: c_int = 5;
 const HOST_CLASS_NAME: &str = "StremioRsVideoHost";
 static REGISTER_CLASS: Once = Once::new();
 
+#[derive(Debug, Clone)]
+pub struct MediaTrack {
+    pub id: i64,
+    pub label: String,
+    pub selected: bool,
+}
+
 type MpvCreateFn = unsafe extern "C" fn() -> *mut c_void;
 type MpvInitializeFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 type MpvSetOptionFn = unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut c_void) -> c_int;
@@ -29,8 +37,12 @@ type MpvSetOptionStringFn =
 type MpvCommandFn = unsafe extern "C" fn(*mut c_void, *const *const c_char) -> c_int;
 type MpvSetPropertyFn =
     unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut c_void) -> c_int;
+type MpvSetPropertyStringFn =
+    unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int;
 type MpvGetPropertyFn =
     unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut c_void) -> c_int;
+type MpvGetPropertyStringFn = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char;
+type MpvFreeFn = unsafe extern "C" fn(*mut c_void);
 type MpvTerminateDestroyFn = unsafe extern "C" fn(*mut c_void);
 
 struct MpvApi {
@@ -41,7 +53,10 @@ struct MpvApi {
     set_option_string: MpvSetOptionStringFn,
     command: MpvCommandFn,
     set_property: MpvSetPropertyFn,
+    set_property_string: MpvSetPropertyStringFn,
     get_property: MpvGetPropertyFn,
+    get_property_string: MpvGetPropertyStringFn,
+    free: MpvFreeFn,
     terminate_destroy: MpvTerminateDestroyFn,
 }
 
@@ -96,7 +111,10 @@ impl MpvApi {
                 set_option_string: load_sym!("mpv_set_option_string", MpvSetOptionStringFn),
                 command: load_sym!("mpv_command", MpvCommandFn),
                 set_property: load_sym!("mpv_set_property", MpvSetPropertyFn),
+                set_property_string: load_sym!("mpv_set_property_string", MpvSetPropertyStringFn),
                 get_property: load_sym!("mpv_get_property", MpvGetPropertyFn),
+                get_property_string: load_sym!("mpv_get_property_string", MpvGetPropertyStringFn),
+                free: load_sym!("mpv_free", MpvFreeFn),
                 terminate_destroy: load_sym!("mpv_terminate_destroy", MpvTerminateDestroyFn),
             };
             Some(api)
@@ -234,6 +252,11 @@ impl MpvPlayer {
                 ("cache", "yes"),
                 ("demuxer-max-bytes", "150MiB"),
                 ("demuxer-readahead-secs", "20"),
+                ("sub-font", "Segoe UI Variable"),
+                ("sub-font-size", "42"),
+                ("sub-border-size", "2.2"),
+                ("sub-shadow-offset", "1"),
+                ("alang", "en,eng,nl,nld"),
                 ("user-agent", "StremioRS/0.1 (Windows NT 10.0; Win64; x64)"),
             ] {
                 if let (Ok(ck), Ok(cv)) = (CString::new(k), CString::new(v)) {
@@ -359,6 +382,157 @@ impl MpvPlayer {
         let dur = self.get_double("duration").unwrap_or(0.0).max(0.0);
         let is_playing = !self.get_flag("pause").unwrap_or(false);
         Some((pos, dur, is_playing))
+    }
+
+    pub fn audio_tracks(&self) -> Vec<MediaTrack> {
+        self.list_tracks("audio")
+    }
+
+    pub fn subtitle_tracks(&self) -> Vec<MediaTrack> {
+        self.list_tracks("sub")
+    }
+
+    pub fn select_audio_track(&self, track_id: i64) {
+        self.set_i64("aid", track_id);
+    }
+
+    pub fn select_subtitle_track(&self, track_id: Option<i64>) {
+        match track_id {
+            Some(id) => self.set_i64("sid", id),
+            None => self.set_string("sid", "no"),
+        }
+    }
+
+    pub fn add_external_subtitle(&self, url: &str, title: &str, lang: &str) {
+        if let (Ok(cmd), Ok(u), Ok(mode), Ok(t), Ok(l)) = (
+            CString::new("sub-add"),
+            CString::new(url),
+            CString::new("select"),
+            CString::new(title),
+            CString::new(lang),
+        ) {
+            let args = [
+                cmd.as_ptr(),
+                u.as_ptr(),
+                mode.as_ptr(),
+                t.as_ptr(),
+                l.as_ptr(),
+                std::ptr::null(),
+            ];
+            unsafe {
+                let _ = (self.api.command)(self.ctx, args.as_ptr());
+            }
+        }
+    }
+
+    fn list_tracks(&self, kind: &str) -> Vec<MediaTrack> {
+        let count = self.get_i64("track-list/count").unwrap_or(0).clamp(0, 64);
+        let mut tracks = Vec::new();
+        for i in 0..count {
+            let typ = self
+                .get_string(&format!("track-list/{i}/type"))
+                .unwrap_or_default();
+            if typ != kind {
+                continue;
+            }
+            let Some(id) = self.get_i64(&format!("track-list/{i}/id")) else {
+                continue;
+            };
+            let lang = self.get_string(&format!("track-list/{i}/lang"));
+            let title = self.get_string(&format!("track-list/{i}/title"));
+            let codec = self.get_string(&format!("track-list/{i}/codec"));
+            let selected = self
+                .get_flag(&format!("track-list/{i}/selected"))
+                .unwrap_or(false);
+            let external = self
+                .get_flag(&format!("track-list/{i}/external"))
+                .unwrap_or(false);
+
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(l) = lang.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                parts.push(display_language_name(l));
+            }
+            if let Some(t) = title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if parts.first().map(|p| p.eq_ignore_ascii_case(t)) != Some(true) {
+                    parts.push(t.to_string());
+                }
+            }
+            let base = if parts.is_empty() {
+                format!("Track {id}")
+            } else {
+                parts.join(" — ")
+            };
+            let label = if kind == "audio" {
+                match codec.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(c) => format!("{base} ({})", c.to_ascii_uppercase()),
+                    None => base,
+                }
+            } else if external {
+                format!("{base} [External]")
+            } else {
+                base
+            };
+
+            tracks.push(MediaTrack {
+                id,
+                label,
+                selected,
+            });
+        }
+        tracks
+    }
+
+    fn get_i64(&self, name: &str) -> Option<i64> {
+        let key = CString::new(name).ok()?;
+        let mut out: i64 = 0;
+        let rc = unsafe {
+            (self.api.get_property)(
+                self.ctx,
+                key.as_ptr(),
+                MPV_FORMAT_INT64,
+                (&mut out as *mut i64).cast::<c_void>(),
+            )
+        };
+        if rc >= 0 {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    fn set_i64(&self, name: &str, value: i64) {
+        if let Ok(key) = CString::new(name) {
+            let mut val = value;
+            unsafe {
+                let _ = (self.api.set_property)(
+                    self.ctx,
+                    key.as_ptr(),
+                    MPV_FORMAT_INT64,
+                    (&mut val as *mut i64).cast::<c_void>(),
+                );
+            }
+        }
+    }
+
+    fn get_string(&self, name: &str) -> Option<String> {
+        let key = CString::new(name).ok()?;
+        unsafe {
+            let ptr = (self.api.get_property_string)(self.ctx, key.as_ptr());
+            if ptr.is_null() {
+                return None;
+            }
+            let text = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+            (self.api.free)(ptr.cast::<c_void>());
+            Some(text)
+        }
+    }
+
+    fn set_string(&self, name: &str, value: &str) {
+        if let (Ok(key), Ok(val)) = (CString::new(name), CString::new(value)) {
+            unsafe {
+                let _ = (self.api.set_property_string)(self.ctx, key.as_ptr(), val.as_ptr());
+            }
+        }
     }
 
     fn get_flag(&self, name: &str) -> Option<bool> {
