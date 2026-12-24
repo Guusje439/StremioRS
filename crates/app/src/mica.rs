@@ -194,7 +194,6 @@ pub fn configure_app_window(
 
     if AppWindowTitleBar::IsCustomizationSupported().unwrap_or(false) {
         if let Ok(title_bar) = app_window.TitleBar() {
-            let _ = title_bar.SetExtendsContentIntoTitleBar(true);
             let _ = title_bar.SetPreferredHeightOption(TitleBarHeightOption::Tall);
         }
     }
@@ -257,6 +256,21 @@ pub fn toggle_fullscreen(app_window: &AppWindow) -> bool {
     };
     let _ = app_window.SetPresenterByKind(next);
     !is_fullscreen
+}
+
+pub fn exit_fullscreen_if_active(app_window: &AppWindow) -> bool {
+    let is_fullscreen = app_window
+        .Presenter()
+        .ok()
+        .and_then(|p| p.Kind().ok())
+        .map(|k| k == AppWindowPresenterKind::FullScreen)
+        .unwrap_or(false);
+    if is_fullscreen {
+        let _ = app_window.SetPresenterByKind(AppWindowPresenterKind::Default);
+        true
+    } else {
+        false
+    }
 }
 
 pub fn current_window_size(app_window: &AppWindow) -> Option<(i32, i32)> {

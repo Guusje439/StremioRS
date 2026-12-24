@@ -5,7 +5,7 @@ use windows::Foundation::{TimeSpan, TypedEventHandler, Uri};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DSurface;
 use windows::Media::Core::MediaSource;
 use windows::Media::MediaPlaybackType;
-use windows::Media::Playback::{MediaPlaybackState, MediaPlayer};
+use windows::Media::Playback::{MediaPlaybackState, MediaPlayer, MediaPlayerFailedEventArgs};
 use windows::Storage::Streams::RandomAccessStreamReference;
 use windows::Win32::Foundation::BOOL;
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
@@ -152,6 +152,24 @@ impl Dx12VideoPlayer {
                     Ok(())
                 });
             media_player.VideoFrameAvailable(&frame_handler)?;
+
+            let failed_handler = TypedEventHandler::<MediaPlayer, MediaPlayerFailedEventArgs>::new(
+                move |_sender, args| {
+                    if let Some(args) = args {
+                        let msg = args
+                            .ErrorMessage()
+                            .map(|m| m.to_string_lossy())
+                            .unwrap_or_default();
+                        let code = args
+                            .ExtendedErrorCode()
+                            .map(|hr| hr.0)
+                            .unwrap_or_default();
+                        tracing::warn!("Media playback error (0x{:08x}): {}", code, msg);
+                    }
+                    Ok(())
+                },
+            );
+            let _ = media_player.MediaFailed(&failed_handler);
 
             Ok(Self {
                 dx12,

@@ -12,7 +12,7 @@
   <Properties>
     <DisplayName>StremioRS</DisplayName>
     <PublisherDisplayName>StremioRS Contributors</PublisherDisplayName>
-    <Description>A native Rust Stremio client for Windows 11 with WinUI 3, Mica, and DirectX 12.</Description>
+    <Description>A native Rust Stremio client for Windows 11 with WinUI 3 and Mica.</Description>
     <Logo>Assets\StoreLogo.png</Logo>
   </Properties>
   <Resources>
@@ -32,7 +32,7 @@
       EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements
         DisplayName="StremioRS"
-        Description="A native Rust Stremio client for Windows 11 with WinUI 3, Mica, and DirectX 12."
+        Description="A native Rust Stremio client for Windows 11 with WinUI 3 and Mica."
         Square150x150Logo="Assets\Square150x150Logo.png"
         Square44x44Logo="Assets\Square44x44Logo.png"
         BackgroundColor="transparent" />

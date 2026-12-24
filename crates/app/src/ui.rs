@@ -1,6 +1,6 @@
 use crate::mica::{
-    configure_app_window, current_window_size, open_uri, toggle_fullscreen, BackdropController,
-    MicaStyle,
+    configure_app_window, current_window_size, exit_fullscreen_if_active, open_uri,
+    toggle_fullscreen, BackdropController, MicaStyle,
 };
 use crate::player;
 use std::cell::RefCell;
@@ -11,14 +11,19 @@ use stremio_core_rs::addon::AddonResource;
 use stremio_core_rs::{AppAction, AppState, AppStore, CatalogItem, LibraryItem, Stream, View};
 use windows::core::{implement, IInspectable, Interface, Result, HSTRING};
 use windows::Foundation::TypedEventHandler;
+use windows::System::{VirtualKey, VirtualKeyModifiers};
 use windows::UI::Text::FontWeight;
 use windows::UI::Xaml::Interop::TypeName;
 use windows_app::Microsoft::UI::Dispatching::{DispatcherQueue, DispatcherQueueHandler};
 use windows_app::Microsoft::UI::Windowing::AppWindow;
 use windows_app::Microsoft::UI::Xaml as mux;
+use windows_app::Microsoft::UI::Xaml::Automation::AutomationProperties;
 use windows_app::Microsoft::UI::Xaml::Controls as mxc;
 use windows_app::Microsoft::UI::Xaml::Controls::Primitives::RangeBaseValueChangedEventHandler;
 use windows_app::Microsoft::UI::Xaml::Controls::XamlControlsResources;
+use windows_app::Microsoft::UI::Xaml::Input::{
+    DoubleTappedEventHandler, KeyboardAccelerator, KeyboardAcceleratorInvokedEventArgs,
+};
 use windows_app::Microsoft::UI::Xaml::Markup::{
     IXamlMetadataProvider, IXamlMetadataProvider_Impl, XmlnsDefinition,
 };
@@ -84,6 +89,7 @@ struct UiHandles {
 }
 
 struct PlayerUiHandles {
+    playback_panel: mxc::SwapChainPanel,
     seek_slider: mxc::Slider,
     elapsed_tb: mxc::TextBlock,
     duration_tb: mxc::TextBlock,
@@ -166,7 +172,7 @@ impl IApplicationOverrides_Impl for App {
 
         let (
             root,
-            drag_region,
+            title_bar,
             rail_host,
             rail_stack,
             rail_settings_host,
@@ -179,7 +185,7 @@ impl IApplicationOverrides_Impl for App {
             dispatcher_queue,
         ) = build_shell(&window, backdrop.is_some(), &self.store)?;
         window.SetContent(&root)?;
-        let _ = window.SetTitleBar(&drag_region);
+        let _ = window.SetTitleBar(&title_bar);
 
         let handles = UiHandles {
             window: window.clone(),
@@ -303,12 +309,14 @@ fn build_shell(
     row_defs.Append(&top_row)?;
     row_defs.Append(&body_row)?;
 
-    // Clean Windows 11 Mica top bar (borderless Fluent icons + custom StremioRS logo + centered search)
+    // Clean Windows 11 Mica top bar (passed directly to Window::SetTitleBar so empty space drags
+    // while interactive child controls like AutoSuggestBox and Buttons remain fully clickable).
     let top_bar_border = mxc::Border::new()?;
     top_bar_border.SetBackground(&solid_brush(SURFACE_TOPBAR)?)?;
     mxc::Grid::SetRow(&top_bar_border, 0)?;
 
     let top_bar = mxc::Grid::new()?;
+    top_bar.SetBackground(&solid_brush(SURFACE_TRANSPARENT)?)?;
     let top_cols = top_bar.ColumnDefinitions()?;
     for (val, unit) in [
         (80.0, mux::GridUnitType::Pixel),  // Custom StremioRS logo aligned over left rail
@@ -324,13 +332,6 @@ fn build_shell(
         })?;
         top_cols.Append(&cd)?;
     }
-
-    // Dedicated drag strip spanning behind the entire top bar so any empty area drags & snaps the window.
-    let drag_region = mxc::Grid::new()?;
-    drag_region.SetBackground(&solid_brush(SURFACE_TRANSPARENT)?)?;
-    mxc::Grid::SetColumn(&drag_region, 0)?;
-    mxc::Grid::SetColumnSpan(&drag_region, 5)?;
-    top_bar.Children()?.Append(&drag_region)?;
 
     // Col 0: Custom StremioRS Fluent app logo button
     let emblem_btn = mxc::Button::new()?;
@@ -352,6 +353,7 @@ fn build_shell(
     })?;
     emblem_btn.SetHorizontalAlignment(mux::HorizontalAlignment::Center)?;
     emblem_btn.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+    set_accessibility(&emblem_btn, "Home", "Go to Board");
     if let Some(logo_img) = load_local_logo_image(30.0) {
         emblem_btn.SetContent(&logo_img)?;
     } else {
@@ -380,8 +382,9 @@ fn build_shell(
         Bottom: 0.0,
     })?;
 
-    let back_btn = fluent_icon_button(mxc::Symbol::Back, 34.0)?;
+    let back_btn = fluent_icon_button(mxc::Symbol::Back, 34.0, "Back", "Back (Alt+Left)")?;
     back_btn.SetIsEnabled(false)?;
+    attach_accelerator(&back_btn, VirtualKey::Left, VirtualKeyModifiers::Menu, None);
     let store_back = Arc::clone(store);
     let back_handler = mux::RoutedEventHandler::new(move |_s, _a| {
         store_back.dispatch(AppAction::GoBack);
@@ -407,6 +410,7 @@ fn build_shell(
     search_box.SetMaxWidth(460.0)?;
     search_box.SetHorizontalAlignment(mux::HorizontalAlignment::Center)?;
     search_box.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+    let _ = AutomationProperties::SetName(&search_box, &h("Search or paste link"));
     mxc::Grid::SetColumn(&search_box, 2)?;
     top_bar.Children()?.Append(&search_box)?;
 
@@ -430,7 +434,13 @@ fn build_shell(
     status_text.SetTextTrimming(mux::TextTrimming::CharacterEllipsis)?;
     right_actions.Children()?.Append(&status_text)?;
 
-    let fs_btn = fluent_icon_button(mxc::Symbol::FullScreen, 34.0)?;
+    let fs_btn = fluent_icon_button(
+        mxc::Symbol::FullScreen,
+        34.0,
+        "Toggle Fullscreen",
+        "Toggle Fullscreen (F11)",
+    )?;
+    attach_accelerator(&fs_btn, VirtualKey::F11, VirtualKeyModifiers::None, None);
     let fs_handler = mux::RoutedEventHandler::new(move |_s, _a| {
         UI.with(|ui| {
             if let Some(handles) = ui.borrow().as_ref() {
@@ -444,7 +454,12 @@ fn build_shell(
     fs_btn.Click(&fs_handler)?;
     right_actions.Children()?.Append(&fs_btn)?;
 
-    let acct_btn = fluent_icon_button(mxc::Symbol::Contact, 34.0)?;
+    let acct_btn = fluent_icon_button(
+        mxc::Symbol::Contact,
+        34.0,
+        "Account and Settings",
+        "Account & Settings",
+    )?;
     let store_acct = Arc::clone(store);
     let acct_handler = mux::RoutedEventHandler::new(move |_s, _a| {
         store_acct.dispatch(AppAction::SetView(View::Settings));
@@ -576,7 +591,7 @@ fn build_shell(
     let dispatcher_queue = window.DispatcherQueue()?;
     Ok((
         root,
-        drag_region,
+        top_bar,
         rail_host,
         rail_stack,
         rail_settings_host,
@@ -2258,11 +2273,28 @@ fn build_player_page(
         .map(|s| single_line(&s.display_title()))
         .unwrap_or_else(|| "Now Playing".to_string());
 
-    // 1. Edge-to-edge hardware-accelerated video surface filling 100% of the cinema canvas
+    // 1. Centered 16:9 hardware-accelerated video surface inside pure #000000 cinema canvas
     let playback_panel = mxc::SwapChainPanel::new()?;
-    playback_panel.SetHorizontalAlignment(mux::HorizontalAlignment::Stretch)?;
-    playback_panel.SetVerticalAlignment(mux::VerticalAlignment::Stretch)?;
+    playback_panel.SetHorizontalAlignment(mux::HorizontalAlignment::Center)?;
+    playback_panel.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+    let init_w = (state.preferences.window_width as f64).max(960.0);
+    let init_h = ((state.preferences.window_height as f64) - 54.0).max(540.0);
+    let (fit_w, fit_h) = fit_aspect_16_9(init_w, init_h);
+    let _ = playback_panel.SetWidth(fit_w);
+    let _ = playback_panel.SetHeight(fit_h);
     root.Children()?.Append(&playback_panel)?;
+
+    let double_tap_handler = DoubleTappedEventHandler::new(move |_sender, _args| {
+        UI.with(|ui| {
+            if let Some(handles) = ui.borrow().as_ref() {
+                if let Some(app_win) = handles.app_window.as_ref() {
+                    let _ = toggle_fullscreen(app_win);
+                }
+            }
+        });
+        Ok(())
+    });
+    let _ = playback_panel.DoubleTapped(&double_tap_handler);
 
     let server_url = state.preferences.streaming_server_url.as_str();
     let embedded_url = state
@@ -2280,31 +2312,44 @@ fn build_player_page(
             tracing::warn!("Media player fallback to cleared surface: {err}");
             let _ = crate::dx12::attach(&playback_panel);
         } else {
-            let size_handler = mux::SizeChangedEventHandler::new(move |sender, args| {
+            // Resize SwapChainPanel cleanly to exact 16:9 fit on window resize so letterboxing
+            // stays pure #000000 with zero Mica sidebars.
+            let root_size_handler = mux::SizeChangedEventHandler::new(move |_sender, args| {
                 if let Some(args) = args {
                     if let Ok(sz) = args.NewSize() {
-                        let (sx, sy) = sender
-                            .as_ref()
-                            .and_then(|s| s.cast::<mxc::SwapChainPanel>().ok())
-                            .map(|p| {
-                                (
-                                    p.CompositionScaleX().unwrap_or(1.0),
-                                    p.CompositionScaleY().unwrap_or(1.0),
-                                )
-                            })
-                            .unwrap_or((1.0, 1.0));
-                        player::update_viewport(sz.Width as f64, sz.Height as f64, sx, sy);
+                        let (fw, fh) = fit_aspect_16_9(sz.Width as f64, sz.Height as f64);
+                        PLAYER_UI.with(|slot| {
+                            if let Some(ui) = slot.borrow().as_ref() {
+                                let _ = ui.playback_panel.SetWidth(fw);
+                                let _ = ui.playback_panel.SetHeight(fh);
+                                let sx = ui.playback_panel.CompositionScaleX().unwrap_or(1.0);
+                                let sy = ui.playback_panel.CompositionScaleY().unwrap_or(1.0);
+                                player::update_viewport(fw, fh, sx, sy);
+                            }
+                        });
                     }
                 }
                 Ok(())
             });
-            let _ = playback_panel.SizeChanged(&size_handler);
+            let _ = root.SizeChanged(&root_size_handler);
+
+            // Follow Microsoft Learn's SwapChainPanel DPI checklist: respond to monitor DPI changes.
+            let scale_handler =
+                TypedEventHandler::<mxc::SwapChainPanel, IInspectable>::new(move |sender, _args| {
+                    if let Some(panel) = sender {
+                        let w = panel.ActualWidth().unwrap_or(0.0);
+                        let h = panel.ActualHeight().unwrap_or(0.0);
+                        let sx = panel.CompositionScaleX().unwrap_or(1.0);
+                        let sy = panel.CompositionScaleY().unwrap_or(1.0);
+                        player::update_viewport(w, h, sx, sy);
+                    }
+                    Ok(())
+                });
+            let _ = playback_panel.CompositionScaleChanged(&scale_handler);
 
             let sx = playback_panel.CompositionScaleX().unwrap_or(1.0);
             let sy = playback_panel.CompositionScaleY().unwrap_or(1.0);
-            let init_w = (state.preferences.window_width as f64).max(960.0);
-            let init_h = ((state.preferences.window_height as f64) - 56.0).max(540.0);
-            player::update_viewport(init_w, init_h, sx, sy);
+            player::update_viewport(fit_w, fit_h, sx, sy);
         }
     } else {
         let _ = crate::dx12::attach(&playback_panel);
@@ -2327,7 +2372,7 @@ fn build_player_page(
     top_row.SetSpacing(12.0)?;
     top_row.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
 
-    let close_btn = fluent_icon_button(mxc::Symbol::Back, 38.0)?;
+    let close_btn = fluent_icon_button(mxc::Symbol::Back, 38.0, "Close Player", "Back (Esc)")?;
     let store_close = Arc::clone(store);
     let close_handler = mux::RoutedEventHandler::new(move |_s, _a| {
         PLAYER_UI.with(|slot| *slot.borrow_mut() = None);
@@ -2395,6 +2440,7 @@ fn build_player_page(
     seek_slider.SetMinimum(0.0)?;
     seek_slider.SetMaximum(100.0)?;
     set_slider_value(&seek_slider, 0.0)?;
+    set_accessibility(&seek_slider, "Playback timeline", "Seek playback");
     seek_slider.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
     seek_slider.SetMargin(mux::Thickness {
         Left: 8.0,
@@ -2487,7 +2533,18 @@ fn build_player_page(
     center_row.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
     mxc::Grid::SetColumn(&center_row, 1)?;
 
-    let back10 = fluent_icon_button(mxc::Symbol::Previous, 38.0)?;
+    let back10 = fluent_icon_button(
+        mxc::Symbol::Previous,
+        38.0,
+        "Seek back 10 seconds",
+        "Seek back 10s (Left)",
+    )?;
+    attach_accelerator(
+        &back10,
+        VirtualKey::Left,
+        VirtualKeyModifiers::None,
+        Some(&root),
+    );
     let back10_handler = mux::RoutedEventHandler::new(move |_s, _a| {
         player::seek_relative(-10);
         Ok(())
@@ -2513,6 +2570,13 @@ fn build_player_page(
         Right: 0.0,
         Bottom: 0.0,
     })?;
+    set_accessibility(&play_pause_btn, "Play or Pause", "Play / Pause (Space)");
+    attach_accelerator(
+        &play_pause_btn,
+        VirtualKey::Space,
+        VirtualKeyModifiers::None,
+        Some(&root),
+    );
     play_pause_btn.SetContent(&mxc::SymbolIcon::CreateInstanceWithSymbol(
         mxc::Symbol::Pause,
     )?)?;
@@ -2533,7 +2597,18 @@ fn build_player_page(
     play_pause_btn.Click(&play_handler)?;
     center_row.Children()?.Append(&play_pause_btn)?;
 
-    let fwd30 = fluent_icon_button(mxc::Symbol::Next, 38.0)?;
+    let fwd30 = fluent_icon_button(
+        mxc::Symbol::Next,
+        38.0,
+        "Seek forward 30 seconds",
+        "Seek forward 30s (Right)",
+    )?;
+    attach_accelerator(
+        &fwd30,
+        VirtualKey::Right,
+        VirtualKeyModifiers::None,
+        Some(&root),
+    );
     let fwd30_handler = mux::RoutedEventHandler::new(move |_s, _a| {
         player::seek_relative(30);
         Ok(())
@@ -2550,7 +2625,18 @@ fn build_player_page(
     right_row.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
     mxc::Grid::SetColumn(&right_row, 2)?;
 
-    let mute_btn = fluent_icon_button(mxc::Symbol::Volume, 36.0)?;
+    let mute_btn = fluent_icon_button(
+        mxc::Symbol::Volume,
+        36.0,
+        "Mute or Unmute",
+        "Mute / Unmute (M)",
+    )?;
+    attach_accelerator(
+        &mute_btn,
+        VirtualKey::M,
+        VirtualKeyModifiers::None,
+        Some(&root),
+    );
     let mute_handler = mux::RoutedEventHandler::new(move |sender, _a| {
         let muted = player::toggle_mute();
         if let Some(btn) = sender.as_ref().and_then(|s| s.cast::<mxc::Button>().ok()) {
@@ -2572,6 +2658,7 @@ fn build_player_page(
     vol_slider.SetMinimum(0.0)?;
     vol_slider.SetMaximum(100.0)?;
     set_slider_value(&vol_slider, 100.0)?;
+    set_accessibility(&vol_slider, "Volume", "Volume");
     vol_slider.SetWidth(104.0)?;
     vol_slider.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
     vol_slider.SetMargin(mux::Thickness {
@@ -2592,7 +2679,12 @@ fn build_player_page(
     right_row.Children()?.Append(&vol_slider)?;
 
     if let Some(uri) = launch_uri {
-        let ext_btn = fluent_icon_button(mxc::Symbol::OpenWith, 36.0)?;
+        let ext_btn = fluent_icon_button(
+            mxc::Symbol::OpenWith,
+            36.0,
+            "Open in external player",
+            "Open in external player",
+        )?;
         let ext_handler = mux::RoutedEventHandler::new(move |_s, _a| {
             let _ = open_uri(&uri);
             Ok(())
@@ -2601,7 +2693,18 @@ fn build_player_page(
         right_row.Children()?.Append(&ext_btn)?;
     }
 
-    let fs_btn = fluent_icon_button(mxc::Symbol::FullScreen, 36.0)?;
+    let fs_btn = fluent_icon_button(
+        mxc::Symbol::FullScreen,
+        36.0,
+        "Toggle Fullscreen",
+        "Toggle Fullscreen (F)",
+    )?;
+    attach_accelerator(
+        &fs_btn,
+        VirtualKey::F,
+        VirtualKeyModifiers::None,
+        Some(&root),
+    );
     let fs_handler = mux::RoutedEventHandler::new(move |_s, _a| {
         UI.with(|ui| {
             if let Some(handles) = ui.borrow().as_ref() {
@@ -2620,11 +2723,44 @@ fn build_player_page(
     deck.SetChild(&deck_stack)?;
     root.Children()?.Append(&deck)?;
 
+    // Escape exits Fullscreen first, or closes the player back to Detail.
+    if let Ok(esc_accel) = KeyboardAccelerator::new() {
+        let _ = esc_accel.SetKey(VirtualKey::Escape);
+        let _ = esc_accel.SetModifiers(VirtualKeyModifiers::None);
+        let store_esc = Arc::clone(store);
+        let esc_handler =
+            TypedEventHandler::<KeyboardAccelerator, KeyboardAcceleratorInvokedEventArgs>::new(
+                move |_sender, args| {
+                    let exited_fs = UI.with(|ui| {
+                        ui.borrow()
+                            .as_ref()
+                            .and_then(|h| h.app_window.as_ref())
+                            .map(exit_fullscreen_if_active)
+                            .unwrap_or(false)
+                    });
+                    if !exited_fs {
+                        PLAYER_UI.with(|slot| *slot.borrow_mut() = None);
+                        player::shutdown();
+                        store_esc.dispatch(AppAction::ClosePlayer);
+                    }
+                    if let Some(args) = args {
+                        let _ = args.SetHandled(true);
+                    }
+                    Ok(())
+                },
+            );
+        let _ = esc_accel.Invoked(&esc_handler);
+        if let Ok(list) = root.KeyboardAccelerators() {
+            let _ = list.Append(&esc_accel);
+        }
+    }
+
     // Start low-overhead progress poller (updates XAML only when displayed second changes).
     let poller_alive = Arc::new(AtomicBool::new(true));
     let alive_flag = Arc::clone(&poller_alive);
     PLAYER_UI.with(|slot| {
         *slot.borrow_mut() = Some(PlayerUiHandles {
+            playback_panel,
             seek_slider,
             elapsed_tb,
             duration_tb,
@@ -2733,7 +2869,49 @@ fn load_local_logo_image(size: f64) -> Option<mxc::Image> {
     None
 }
 
-fn fluent_icon_button(symbol: mxc::Symbol, size: f64) -> Result<mxc::Button> {
+fn fit_aspect_16_9(avail_w: f64, avail_h: f64) -> (f64, f64) {
+    let w = avail_w.max(320.0);
+    let h = avail_h.max(180.0);
+    let target_w = w.min(h * (16.0 / 9.0));
+    let target_h = target_w * (9.0 / 16.0);
+    (target_w.round(), target_h.round())
+}
+
+fn set_accessibility<T: Interface>(element: &T, name: &str, tooltip: &str) {
+    if let Ok(dep) = element.cast::<mux::DependencyObject>() {
+        let _ = AutomationProperties::SetName(&dep, &h(name));
+        if let Ok(tip) = text_content(tooltip) {
+            let _ = mxc::ToolTipService::SetToolTip(&dep, &tip);
+        }
+    }
+}
+
+fn attach_accelerator(
+    btn: &mxc::Button,
+    key: VirtualKey,
+    modifiers: VirtualKeyModifiers,
+    scope_owner: Option<&mxc::Grid>,
+) {
+    if let Ok(accel) = KeyboardAccelerator::new() {
+        let _ = accel.SetKey(key);
+        let _ = accel.SetModifiers(modifiers);
+        if let Some(owner) = scope_owner {
+            if let Ok(dep) = owner.cast::<mux::DependencyObject>() {
+                let _ = accel.SetScopeOwner(&dep);
+            }
+        }
+        if let Ok(list) = btn.KeyboardAccelerators() {
+            let _ = list.Append(&accel);
+        }
+    }
+}
+
+fn fluent_icon_button(
+    symbol: mxc::Symbol,
+    size: f64,
+    name: &str,
+    tooltip: &str,
+) -> Result<mxc::Button> {
     let btn = mxc::Button::new()?;
     btn.SetWidth(size)?;
     btn.SetHeight(size)?;
@@ -2751,6 +2929,7 @@ fn fluent_icon_button(symbol: mxc::Symbol, size: f64) -> Result<mxc::Button> {
         Right: 0.0,
         Bottom: 0.0,
     })?;
+    set_accessibility(&btn, name, tooltip);
     btn.SetContent(&mxc::SymbolIcon::CreateInstanceWithSymbol(symbol)?)?;
     Ok(btn)
 }

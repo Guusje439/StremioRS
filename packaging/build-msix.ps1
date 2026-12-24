@@ -69,6 +69,7 @@ if (-not $sdk) {
 }
 $toolDirectory = Join-Path $sdk.FullName "x64"
 $makeAppx = Join-Path $toolDirectory "makeappx.exe"
+$makePri = Join-Path $toolDirectory "makepri.exe"
 $signTool = Join-Path $toolDirectory "signtool.exe"
 foreach ($tool in @($makeAppx, $signTool)) {
     if (-not (Test-Path $tool)) {
@@ -77,6 +78,20 @@ foreach ($tool in @($makeAppx, $signTool)) {
 }
 
 New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
+
+if (Test-Path $makePri) {
+    $priConfig = Join-Path $OutputDirectory "priconfig.xml"
+    & $makePri createconfig /cf $priConfig /dq en-US /o
+    if ($LASTEXITCODE -ne 0) {
+        throw "makepri createconfig failed with exit code $LASTEXITCODE"
+    }
+    & $makePri new /pr $staging /cf $priConfig /mn $manifestPath /of (Join-Path $staging "resources.pri") /in "Guusje439.StremioRS" /o
+    if ($LASTEXITCODE -ne 0) {
+        throw "makepri new failed with exit code $LASTEXITCODE"
+    }
+    Remove-Item -Force $priConfig -ErrorAction SilentlyContinue
+}
+
 $msix = Join-Path $OutputDirectory ("StremioRS-{0}-x64.msix" -f $Version)
 if (Test-Path $msix) {
     Remove-Item -Force $msix
