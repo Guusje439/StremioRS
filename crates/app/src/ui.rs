@@ -25,6 +25,7 @@ use windows_app::Microsoft::UI::Xaml::Controls::Primitives::RangeBaseValueChange
 use windows_app::Microsoft::UI::Xaml::Controls::XamlControlsResources;
 use windows_app::Microsoft::UI::Xaml::Input::{
     DoubleTappedEventHandler, KeyboardAccelerator, KeyboardAcceleratorInvokedEventArgs,
+    KeyboardAcceleratorPlacementMode,
 };
 use windows_app::Microsoft::UI::Xaml::Markup::{
     IXamlMetadataProvider, IXamlMetadataProvider_Impl, XmlnsDefinition,
@@ -2876,7 +2877,9 @@ fn build_player_page(
             Ok(())
         });
         let _ = esc_accel.Invoked(&esc_handler);
-        if let Ok(list) = root.KeyboardAccelerators() {
+        let _ = close_btn
+            .SetKeyboardAcceleratorPlacementMode(KeyboardAcceleratorPlacementMode::Hidden);
+        if let Ok(list) = close_btn.KeyboardAccelerators() {
             let _ = list.Append(&esc_accel);
         }
     }
@@ -3044,6 +3047,7 @@ fn attach_accelerator(
                 let _ = accel.SetScopeOwner(&dep);
             }
         }
+        let _ = btn.SetKeyboardAcceleratorPlacementMode(KeyboardAcceleratorPlacementMode::Hidden);
         if let Ok(list) = btn.KeyboardAccelerators() {
             let _ = list.Append(&accel);
         }
