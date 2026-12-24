@@ -51,6 +51,26 @@ jobs:
         shell: pwsh
         run: cargo build -p stremio-winui --target x86_64-pc-windows-msvc --release
 
+      - name: Bundle libmpv-2.dll (WASAPI + full codec support)
+        shell: pwsh
+        run: |
+          $destDir = 'target/x86_64-pc-windows-msvc/release'
+          $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest' -Headers @{ 'User-Agent' = 'StremioRS-CI' }
+          $asset = $release.assets | Where-Object { $_.name -match '^mpv-dev-x86_64-\d{8}-git-.*\.7z$' } | Select-Object -First 1
+          if (-not $asset) {
+            throw 'Unable to locate mpv-dev-x86_64 archive in shinchiro/mpv-winbuild-cmake latest release'
+          }
+          $archive = Join-Path $env:RUNNER_TEMP $asset.name
+          $extract = Join-Path $env:RUNNER_TEMP 'libmpv-extract'
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $archive
+          7z x $archive "-o$extract" -y | Out-Null
+          $dll = Get-ChildItem -Path $extract -Filter 'libmpv-2.dll' -Recurse | Select-Object -First 1
+          if (-not $dll) {
+            throw 'libmpv-2.dll not found inside mpv-dev archive'
+          }
+          Copy-Item -Force $dll.FullName (Join-Path $destDir 'libmpv-2.dll')
+          Write-Host "Bundled $($dll.Name) ($($dll.Length) bytes) from $($asset.name)"
+
       - name: Package and sign MSIX
         shell: pwsh
         env:

@@ -308,7 +308,7 @@ fn ensure_system_dispatcher_queue() -> Option<DispatcherQueueController> {
     unsafe { CreateDispatcherQueueController(options).ok() }
 }
 
-fn window_hwnd(window: &Window) -> Option<HWND> {
+pub fn window_hwnd(window: &Window) -> Option<HWND> {
     let native = window.cast::<IWindowNative>().ok()?;
     let mut hwnd = HWND::default();
     unsafe {

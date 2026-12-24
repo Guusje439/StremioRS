@@ -833,7 +833,8 @@ fn render_state(state: AppState) -> Result<()> {
             View::Detail => build_detail_page(&state, &handles.store)?,
             View::Player => {
                 let dq = handles.dispatcher_queue.clone();
-                build_player_page(&state, &handles.store, dq)?
+                let parent_hwnd = crate::mica::window_hwnd(&handles.window);
+                build_player_page(&state, &handles.store, dq, parent_hwnd)?
             }
             View::Settings => {
                 build_settings_page(&state, &handles.store, backdrop_label, backdrop_style)?
@@ -2370,15 +2371,29 @@ fn build_detail_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
     Ok(root.cast()?)
 }
 
-/// Native Windows 11 Media Player cinema view: edge-to-edge video, sleek translucent top bar,
-/// and docked full-width Windows 11 Media Player bottom control deck.
+/// Native Windows 11 Media Player cinema view: non-overlapping 3-row layout
+/// (54px header | 1* video stage | 112px docked Windows 11 Media Player bottom control deck).
 fn build_player_page(
     state: &AppState,
     store: &Arc<AppStore>,
     dispatcher_queue: DispatcherQueue,
+    parent_hwnd: Option<windows::Win32::Foundation::HWND>,
 ) -> Result<mux::UIElement> {
     let root = mxc::Grid::new()?;
     root.SetBackground(&solid_brush(0xFF_00_00_00)?)?;
+    let prows = root.RowDefinitions()?;
+    for (val, unit) in [
+        (54.0, mux::GridUnitType::Pixel),
+        (1.0, mux::GridUnitType::Star),
+        (112.0, mux::GridUnitType::Pixel),
+    ] {
+        let rd = mxc::RowDefinition::new()?;
+        rd.SetHeight(mux::GridLength {
+            Value: val,
+            GridUnitType: unit,
+        })?;
+        prows.Append(&rd)?;
+    }
 
     let title_str = state
         .selected_meta
@@ -2391,16 +2406,21 @@ fn build_player_page(
         .map(|s| single_line(&s.display_title()))
         .unwrap_or_else(|| "Now Playing".to_string());
 
-    // 1. Centered 16:9 hardware-accelerated video surface inside pure #000000 cinema canvas
+    // 1. Row 1: Pure #000000 video stage (hosts libmpv child HWND or DX12 SwapChainPanel)
+    let video_stage = mxc::Grid::new()?;
+    video_stage.SetBackground(&solid_brush(0xFF_00_00_00)?)?;
+    mxc::Grid::SetRow(&video_stage, 1)?;
+
     let playback_panel = mxc::SwapChainPanel::new()?;
     playback_panel.SetHorizontalAlignment(mux::HorizontalAlignment::Center)?;
     playback_panel.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
     let init_w = (state.preferences.window_width as f64).max(960.0);
-    let init_h = ((state.preferences.window_height as f64) - 54.0).max(540.0);
+    let init_h = ((state.preferences.window_height as f64) - 223.0).max(360.0);
     let (fit_w, fit_h) = fit_aspect_16_9(init_w, init_h);
     let _ = playback_panel.SetWidth(fit_w);
     let _ = playback_panel.SetHeight(fit_h);
-    root.Children()?.Append(&playback_panel)?;
+    video_stage.Children()?.Append(&playback_panel)?;
+    root.Children()?.Append(&video_stage)?;
 
     let double_tap_handler = DoubleTappedEventHandler::new(move |_sender, _args| {
         UI.with(|ui| {
@@ -2412,7 +2432,7 @@ fn build_player_page(
         });
         Ok(())
     });
-    let _ = playback_panel.DoubleTapped(&double_tap_handler);
+    let _ = video_stage.DoubleTapped(&double_tap_handler);
 
     let server_url = state.preferences.streaming_server_url.as_str();
     let embedded_url = state
@@ -2430,15 +2450,19 @@ fn build_player_page(
     });
 
     if let Some(ref play_url) = embedded_url {
-        if let Err(err) =
-            player::attach_and_play(&playback_panel, play_url, title_str, poster, resume_seconds)
-        {
+        if let Err(err) = player::attach_and_play(
+            &playback_panel,
+            parent_hwnd,
+            play_url,
+            title_str,
+            poster,
+            resume_seconds,
+        ) {
             tracing::warn!("Media player fallback to cleared surface: {err}");
             let _ = crate::dx12::attach(&playback_panel);
         } else {
-            // Resize SwapChainPanel cleanly to exact 16:9 fit on window resize so letterboxing
-            // stays pure #000000 with zero Mica sidebars.
-            let root_size_handler = mux::SizeChangedEventHandler::new(move |_sender, args| {
+            // Keep both libmpv child HWND and DX12 SwapChainPanel synced to Row 1 bounds on resize.
+            let stage_size_handler = mux::SizeChangedEventHandler::new(move |_sender, args| {
                 if let Some(args) = args {
                     if let Ok(sz) = args.NewSize() {
                         let (fw, fh) = fit_aspect_16_9(sz.Width as f64, sz.Height as f64);
@@ -2455,7 +2479,7 @@ fn build_player_page(
                 }
                 Ok(())
             });
-            let _ = root.SizeChanged(&root_size_handler);
+            let _ = video_stage.SizeChanged(&stage_size_handler);
 
             // Follow Microsoft Learn's SwapChainPanel DPI checklist: respond to monitor DPI changes.
             let scale_handler = TypedEventHandler::<mxc::SwapChainPanel, IInspectable>::new(
@@ -2480,17 +2504,19 @@ fn build_player_page(
         let _ = crate::dx12::attach(&playback_panel);
     }
 
-    // 2. Full-width sleek translucent top header (matches Windows 11 Media Player video header)
+    // 2. Row 0: Full-width sleek top header (fixed 54px height, matches Windows 11 Media Player)
     let top_bar = mxc::Border::new()?;
+    top_bar.SetHeight(54.0)?;
     top_bar.SetBackground(&solid_brush(SURFACE_PLAYER_TOP)?)?;
     top_bar.SetPadding(mux::Thickness {
         Left: 18.0,
-        Top: 10.0,
+        Top: 8.0,
         Right: 20.0,
-        Bottom: 10.0,
+        Bottom: 8.0,
     })?;
     top_bar.SetHorizontalAlignment(mux::HorizontalAlignment::Stretch)?;
-    top_bar.SetVerticalAlignment(mux::VerticalAlignment::Top)?;
+    top_bar.SetVerticalAlignment(mux::VerticalAlignment::Stretch)?;
+    mxc::Grid::SetRow(&top_bar, 0)?;
 
     let top_row = mxc::StackPanel::new()?;
     top_row.SetOrientation(mxc::Orientation::Horizontal)?;
@@ -2518,8 +2544,9 @@ fn build_player_page(
     top_bar.SetChild(&top_row)?;
     root.Children()?.Append(&top_bar)?;
 
-    // 3. Full-width docked Windows 11 Media Player bottom control deck
+    // 3. Row 2: Full-width docked Windows 11 Media Player bottom control deck (fixed 112px height)
     let deck = mxc::Border::new()?;
+    deck.SetHeight(112.0)?;
     deck.SetBackground(&solid_brush(SURFACE_PLAYER_DECK)?)?;
     deck.SetBorderBrush(&solid_brush(BORDER_SUBTLE)?)?;
     deck.SetBorderThickness(mux::Thickness {
@@ -2532,10 +2559,11 @@ fn build_player_page(
         Left: 24.0,
         Top: 8.0,
         Right: 24.0,
-        Bottom: 14.0,
+        Bottom: 12.0,
     })?;
     deck.SetHorizontalAlignment(mux::HorizontalAlignment::Stretch)?;
-    deck.SetVerticalAlignment(mux::VerticalAlignment::Bottom)?;
+    deck.SetVerticalAlignment(mux::VerticalAlignment::Stretch)?;
+    mxc::Grid::SetRow(&deck, 2)?;
 
     let deck_stack = mxc::StackPanel::new()?;
     deck_stack.SetSpacing(6.0)?;

@@ -2,6 +2,7 @@
 
 mod dx12;
 mod mica;
+mod mpv;
 mod player;
 mod ui;
 

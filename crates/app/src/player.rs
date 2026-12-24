@@ -1,4 +1,5 @@
 use crate::dx12::Dx12SwapChain;
+use crate::mpv::MpvPlayer;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -7,9 +8,11 @@ use windows::Foundation::{TimeSpan, TypedEventHandler, Uri};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DSurface;
 use windows::Media::Core::MediaSource;
 use windows::Media::MediaPlaybackType;
-use windows::Media::Playback::{MediaPlaybackState, MediaPlayer, MediaPlayerFailedEventArgs};
+use windows::Media::Playback::{
+    MediaPlaybackState, MediaPlayer, MediaPlayerAudioCategory, MediaPlayerFailedEventArgs,
+};
 use windows::Storage::Streams::RandomAccessStreamReference;
-use windows::Win32::Foundation::BOOL;
+use windows::Win32::Foundation::{BOOL, HWND};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Resource, D3D11_BIND_RENDER_TARGET,
@@ -25,8 +28,13 @@ use windows_app::Microsoft::UI::Xaml::Controls::SwapChainPanel;
 
 const TICKS_PER_SECOND: i64 = 10_000_000;
 
+enum ActivePlayer {
+    Mpv(MpvPlayer),
+    MediaFoundation(Dx12VideoPlayer),
+}
+
 thread_local! {
-    static NATIVE_PLAYER: RefCell<Option<Dx12VideoPlayer>> = RefCell::new(None);
+    static NATIVE_PLAYER: RefCell<Option<ActivePlayer>> = RefCell::new(None);
 }
 
 /// Zero-copy DirectX 12 frame sink backed by `IDXGISwapChain3` backbuffers wrapped via `ID3D11On12Device`
@@ -136,6 +144,9 @@ impl Dx12VideoPlayer {
             }
 
             let media_player = MediaPlayer::new()?;
+            let _ = media_player.SetAudioCategory(MediaPlayerAudioCategory::Movie);
+            let _ = media_player.SetIsMuted(false);
+            let _ = media_player.SetVolume(1.0);
             media_player.SetIsVideoFrameServerEnabled(true)?;
             media_player.SetAutoPlay(true)?;
 
@@ -243,6 +254,7 @@ impl Dx12VideoPlayer {
 
 pub fn attach_and_play(
     panel: &SwapChainPanel,
+    parent_hwnd: Option<HWND>,
     url: &str,
     title: &str,
     poster_url: Option<&str>,
@@ -251,12 +263,26 @@ pub fn attach_and_play(
     NATIVE_PLAYER.with(|slot| {
         let mut guard = slot.borrow_mut();
         if let Some(existing) = guard.take() {
-            let _ = existing.media_player.Pause();
-            let _ = existing.media_player.Close();
+            if let ActivePlayer::MediaFoundation(mf) = existing {
+                let _ = mf.media_player.Pause();
+                let _ = mf.media_player.Close();
+            }
+        }
+        if let Some(hwnd) = parent_hwnd {
+            match MpvPlayer::try_create(hwnd, url, title, resume_seconds, 111.0, 112.0) {
+                Ok(Some(mpv)) => {
+                    *guard = Some(ActivePlayer::Mpv(mpv));
+                    return Ok(());
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!("libmpv unavailable ({err}); using Media Foundation fallback");
+                }
+            }
         }
         let mut player = Dx12VideoPlayer::create(panel)?;
         player.load_and_play(url, title, poster_url, resume_seconds)?;
-        *guard = Some(player);
+        *guard = Some(ActivePlayer::MediaFoundation(player));
         Ok(())
     })
 }
@@ -264,21 +290,26 @@ pub fn attach_and_play(
 pub fn toggle_play_pause() -> bool {
     NATIVE_PLAYER.with(|slot| {
         let guard = slot.borrow();
-        let Some(player) = guard.as_ref() else {
+        let Some(active) = guard.as_ref() else {
             return false;
         };
-        let is_playing = player
-            .media_player
-            .PlaybackSession()
-            .and_then(|s| s.PlaybackState())
-            .map(|st| st == MediaPlaybackState::Playing)
-            .unwrap_or(false);
-        if is_playing {
-            let _ = player.media_player.Pause();
-            false
-        } else {
-            let _ = player.media_player.Play();
-            true
+        match active {
+            ActivePlayer::Mpv(mpv) => mpv.toggle_play_pause(),
+            ActivePlayer::MediaFoundation(player) => {
+                let is_playing = player
+                    .media_player
+                    .PlaybackSession()
+                    .and_then(|s| s.PlaybackState())
+                    .map(|st| st == MediaPlaybackState::Playing)
+                    .unwrap_or(false);
+                if is_playing {
+                    let _ = player.media_player.Pause();
+                    false
+                } else {
+                    let _ = player.media_player.Play();
+                    true
+                }
+            }
         }
     })
 }
@@ -286,13 +317,18 @@ pub fn toggle_play_pause() -> bool {
 pub fn seek_relative(delta_seconds: i64) {
     NATIVE_PLAYER.with(|slot| {
         let guard = slot.borrow();
-        let Some(player) = guard.as_ref() else {
+        let Some(active) = guard.as_ref() else {
             return;
         };
-        if let Ok(session) = player.media_player.PlaybackSession() {
-            if let Ok(pos) = session.Position() {
-                let target = (pos.Duration + delta_seconds * TICKS_PER_SECOND).max(0);
-                let _ = session.SetPosition(TimeSpan { Duration: target });
+        match active {
+            ActivePlayer::Mpv(mpv) => mpv.seek_relative(delta_seconds),
+            ActivePlayer::MediaFoundation(player) => {
+                if let Ok(session) = player.media_player.PlaybackSession() {
+                    if let Ok(pos) = session.Position() {
+                        let target = (pos.Duration + delta_seconds * TICKS_PER_SECOND).max(0);
+                        let _ = session.SetPosition(TimeSpan { Duration: target });
+                    }
+                }
             }
         }
     });
@@ -301,12 +337,17 @@ pub fn seek_relative(delta_seconds: i64) {
 pub fn seek_to_seconds(seconds: f64) {
     NATIVE_PLAYER.with(|slot| {
         let guard = slot.borrow();
-        let Some(player) = guard.as_ref() else {
+        let Some(active) = guard.as_ref() else {
             return;
         };
-        if let Ok(session) = player.media_player.PlaybackSession() {
-            let target = (seconds.max(0.0) * TICKS_PER_SECOND as f64) as i64;
-            let _ = session.SetPosition(TimeSpan { Duration: target });
+        match active {
+            ActivePlayer::Mpv(mpv) => mpv.seek_to_seconds(seconds),
+            ActivePlayer::MediaFoundation(player) => {
+                if let Ok(session) = player.media_player.PlaybackSession() {
+                    let target = (seconds.max(0.0) * TICKS_PER_SECOND as f64) as i64;
+                    let _ = session.SetPosition(TimeSpan { Duration: target });
+                }
+            }
         }
     });
 }
@@ -314,15 +355,20 @@ pub fn seek_to_seconds(seconds: f64) {
 pub fn set_volume(volume: f64) {
     NATIVE_PLAYER.with(|slot| {
         let mut guard = slot.borrow_mut();
-        let Some(player) = guard.as_mut() else {
+        let Some(active) = guard.as_mut() else {
             return;
         };
-        let clamped = volume.clamp(0.0, 1.0);
-        if clamped > 0.0 && player.muted {
-            player.muted = false;
-            let _ = player.media_player.SetIsMuted(false);
+        match active {
+            ActivePlayer::Mpv(mpv) => mpv.set_volume(volume),
+            ActivePlayer::MediaFoundation(player) => {
+                let clamped = volume.clamp(0.0, 1.0);
+                if clamped > 0.0 && player.muted {
+                    player.muted = false;
+                    let _ = player.media_player.SetIsMuted(false);
+                }
+                let _ = player.media_player.SetVolume(clamped);
+            }
         }
-        let _ = player.media_player.SetVolume(clamped);
     });
 }
 
@@ -330,73 +376,90 @@ pub fn set_volume(volume: f64) {
 pub fn playback_progress() -> Option<(f64, f64, bool)> {
     NATIVE_PLAYER.with(|slot| {
         let guard = slot.borrow();
-        let player = guard.as_ref()?;
-        let session = player.media_player.PlaybackSession().ok()?;
-        let pos = session.Position().ok()?.Duration.max(0) as f64 / TICKS_PER_SECOND as f64;
-        let dur = session
-            .NaturalDuration()
-            .ok()
-            .map(|d| d.Duration.max(0) as f64 / TICKS_PER_SECOND as f64)
-            .unwrap_or(0.0);
-        let is_playing = session
-            .PlaybackState()
-            .map(|st| st == MediaPlaybackState::Playing)
-            .unwrap_or(false);
-        Some((pos, dur, is_playing))
+        let active = guard.as_ref()?;
+        match active {
+            ActivePlayer::Mpv(mpv) => mpv.playback_progress(),
+            ActivePlayer::MediaFoundation(player) => {
+                let session = player.media_player.PlaybackSession().ok()?;
+                let pos = session.Position().ok()?.Duration.max(0) as f64 / TICKS_PER_SECOND as f64;
+                let dur = session
+                    .NaturalDuration()
+                    .ok()
+                    .map(|d| d.Duration.max(0) as f64 / TICKS_PER_SECOND as f64)
+                    .unwrap_or(0.0);
+                let is_playing = session
+                    .PlaybackState()
+                    .map(|st| st == MediaPlaybackState::Playing)
+                    .unwrap_or(false);
+                Some((pos, dur, is_playing))
+            }
+        }
     })
 }
 
 pub fn toggle_mute() -> bool {
     NATIVE_PLAYER.with(|slot| {
         let mut guard = slot.borrow_mut();
-        let Some(player) = guard.as_mut() else {
+        let Some(active) = guard.as_mut() else {
             return false;
         };
-        player.muted = !player.muted;
-        let _ = player.media_player.SetIsMuted(player.muted);
-        player.muted
+        match active {
+            ActivePlayer::Mpv(mpv) => mpv.toggle_mute(),
+            ActivePlayer::MediaFoundation(player) => {
+                player.muted = !player.muted;
+                let _ = player.media_player.SetIsMuted(player.muted);
+                player.muted
+            }
+        }
     })
 }
 
 pub fn update_viewport(width: f64, height: f64, scale_x: f32, scale_y: f32) {
-    if width <= 1.0 || height <= 1.0 {
-        return;
-    }
     NATIVE_PLAYER.with(|slot| {
         let guard = slot.borrow();
-        let Some(player) = guard.as_ref() else {
+        let Some(active) = guard.as_ref() else {
             return;
         };
-        // DXGI composition swap chain maps backbuffer pixels to SwapChainPanel coordinates via matrix transform.
-        let sx = (width as f32 * scale_x.max(1.0)) / crate::dx12::WIDTH as f32;
-        let sy = (height as f32 * scale_y.max(1.0)) / crate::dx12::HEIGHT as f32;
-        // Preserve 16:9 aspect ratio and center letterbox/pillarbox inside the panel.
-        let uniform = sx.min(sy).max(0.01);
-        let rendered_w = crate::dx12::WIDTH as f32 * uniform;
-        let rendered_h = crate::dx12::HEIGHT as f32 * uniform;
-        let panel_w = width as f32 * scale_x.max(1.0);
-        let panel_h = height as f32 * scale_y.max(1.0);
-        let offset_x = ((panel_w - rendered_w) * 0.5).max(0.0);
-        let offset_y = ((panel_h - rendered_h) * 0.5).max(0.0);
-        let matrix = DXGI_MATRIX_3X2_F {
-            _11: uniform / scale_x.max(1.0),
-            _12: 0.0,
-            _21: 0.0,
-            _22: uniform / scale_y.max(1.0),
-            _31: offset_x / scale_x.max(1.0),
-            _32: offset_y / scale_y.max(1.0),
-        };
-        unsafe {
-            let _ = player.dx12.swap_chain.SetMatrixTransform(&matrix);
+        match active {
+            ActivePlayer::Mpv(mpv) => mpv.update_bounds(),
+            ActivePlayer::MediaFoundation(player) => {
+                if width <= 1.0 || height <= 1.0 {
+                    return;
+                }
+                // DXGI composition swap chain maps backbuffer pixels to SwapChainPanel coordinates via matrix transform.
+                let sx = (width as f32 * scale_x.max(1.0)) / crate::dx12::WIDTH as f32;
+                let sy = (height as f32 * scale_y.max(1.0)) / crate::dx12::HEIGHT as f32;
+                // Preserve 16:9 aspect ratio and center letterbox/pillarbox inside the panel.
+                let uniform = sx.min(sy).max(0.01);
+                let rendered_w = crate::dx12::WIDTH as f32 * uniform;
+                let rendered_h = crate::dx12::HEIGHT as f32 * uniform;
+                let panel_w = width as f32 * scale_x.max(1.0);
+                let panel_h = height as f32 * scale_y.max(1.0);
+                let offset_x = ((panel_w - rendered_w) * 0.5).max(0.0);
+                let offset_y = ((panel_h - rendered_h) * 0.5).max(0.0);
+                let matrix = DXGI_MATRIX_3X2_F {
+                    _11: uniform / scale_x.max(1.0),
+                    _12: 0.0,
+                    _21: 0.0,
+                    _22: uniform / scale_y.max(1.0),
+                    _31: offset_x / scale_x.max(1.0),
+                    _32: offset_y / scale_y.max(1.0),
+                };
+                unsafe {
+                    let _ = player.dx12.swap_chain.SetMatrixTransform(&matrix);
+                }
+            }
         }
     });
 }
 
 pub fn shutdown() {
     NATIVE_PLAYER.with(|slot| {
-        if let Some(player) = slot.borrow_mut().take() {
-            let _ = player.media_player.Pause();
-            let _ = player.media_player.Close();
+        if let Some(active) = slot.borrow_mut().take() {
+            if let ActivePlayer::MediaFoundation(player) = active {
+                let _ = player.media_player.Pause();
+                let _ = player.media_player.Close();
+            }
         }
     });
 }
