@@ -2877,8 +2877,8 @@ fn build_player_page(
             Ok(())
         });
         let _ = esc_accel.Invoked(&esc_handler);
-        let _ = close_btn
-            .SetKeyboardAcceleratorPlacementMode(KeyboardAcceleratorPlacementMode::Hidden);
+        let _ =
+            close_btn.SetKeyboardAcceleratorPlacementMode(KeyboardAcceleratorPlacementMode::Hidden);
         if let Ok(list) = close_btn.KeyboardAccelerators() {
             let _ = list.Append(&esc_accel);
         }
