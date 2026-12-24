@@ -160,10 +160,7 @@ impl Dx12VideoPlayer {
                             .ErrorMessage()
                             .map(|m| m.to_string_lossy())
                             .unwrap_or_default();
-                        let code = args
-                            .ExtendedErrorCode()
-                            .map(|hr| hr.0)
-                            .unwrap_or_default();
+                        let code = args.ExtendedErrorCode().map(|hr| hr.0).unwrap_or_default();
                         tracing::warn!("Media playback error (0x{:08x}): {}", code, msg);
                     }
                     Ok(())

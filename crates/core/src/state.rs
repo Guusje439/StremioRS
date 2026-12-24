@@ -1116,8 +1116,7 @@ mod tests {
 
     #[tokio::test]
     async fn navigation_history_and_content_rev_behave_efficiently() {
-        let dir =
-            std::env::temp_dir().join(format!("stremio-rs-nav-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("stremio-rs-nav-test-{}", std::process::id()));
         let path = dir.join("state.json");
         let _ = std::fs::remove_dir_all(&dir);
 
@@ -1129,7 +1128,10 @@ mod tests {
         store.update_status(|s| s.status = "Working...".to_string());
         assert_eq!(store.snapshot().content_rev, rev0);
 
-        store.handle(AppAction::SetView(View::Addons)).await.unwrap();
+        store
+            .handle(AppAction::SetView(View::Addons))
+            .await
+            .unwrap();
         let snap1 = store.snapshot();
         assert_eq!(snap1.active_view, View::Addons);
         assert!(snap1.can_go_back());

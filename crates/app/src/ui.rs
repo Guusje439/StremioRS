@@ -319,9 +319,9 @@ fn build_shell(
     top_bar.SetBackground(&solid_brush(SURFACE_TRANSPARENT)?)?;
     let top_cols = top_bar.ColumnDefinitions()?;
     for (val, unit) in [
-        (80.0, mux::GridUnitType::Pixel),  // Custom StremioRS logo aligned over left rail
+        (80.0, mux::GridUnitType::Pixel), // Custom StremioRS logo aligned over left rail
         (170.0, mux::GridUnitType::Pixel), // Borderless Back + StremioRS title
-        (1.0, mux::GridUnitType::Star),    // Centered Search bar + drag area
+        (1.0, mux::GridUnitType::Star),   // Centered Search bar + drag area
         (240.0, mux::GridUnitType::Pixel), // Status + borderless Fullscreen & Account
         (150.0, mux::GridUnitType::Pixel), // Native Windows 11 Min/Max/Close reserve
     ] {
@@ -659,7 +659,11 @@ fn rail_button(
     let text = styled_text(
         label,
         11.0,
-        if is_active { TEXT_PRIMARY } else { TEXT_SECONDARY },
+        if is_active {
+            TEXT_PRIMARY
+        } else {
+            TEXT_SECONDARY
+        },
         if is_active { Some(FONT_SEMIBOLD) } else { None },
     )?;
     text.SetHorizontalAlignment(mux::HorizontalAlignment::Center)?;
@@ -764,11 +768,13 @@ fn render_state(state: AppState) -> Result<()> {
         }
 
         // Hide left icon rail during immersive cinema playback, matching default Stremio.
-        let _ = handles.rail_host.SetVisibility(if state.active_view == View::Player {
-            mux::Visibility::Collapsed
-        } else {
-            mux::Visibility::Visible
-        });
+        let _ = handles
+            .rail_host
+            .SetVisibility(if state.active_view == View::Player {
+                mux::Visibility::Collapsed
+            } else {
+                mux::Visibility::Visible
+            });
         rebuild_rail(
             &handles.rail_stack,
             &handles.rail_settings_host,
@@ -1010,7 +1016,11 @@ fn build_continue_card(item: &LibraryItem, store: &Arc<AppStore>) -> Result<mux:
     footer.Children()?.Append(&name)?;
 
     let sub = if pct > 0.0 {
-        format!("{}  •  {}% watched", item.r#type, (pct * 100.0).round() as u32)
+        format!(
+            "{}  •  {}% watched",
+            item.r#type,
+            (pct * 100.0).round() as u32
+        )
     } else {
         format!("In Library  •  {}", item.r#type)
     };
@@ -1551,7 +1561,9 @@ fn build_calendar_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::U
         let card = surface_card()?;
         let inner = mxc::StackPanel::new()?;
         inner.SetSpacing(10.0)?;
-        inner.Children()?.Append(&section_title("No series tracked yet")?)?;
+        inner
+            .Children()?
+            .Append(&section_title("No series tracked yet")?)?;
         inner.Children()?.Append(&muted_text(
             "Add TV series to your Library (or sign in to your Stremio account in Settings) to track upcoming and recent episodes here.",
         )?)?;
@@ -2340,8 +2352,8 @@ fn build_player_page(
             let _ = root.SizeChanged(&root_size_handler);
 
             // Follow Microsoft Learn's SwapChainPanel DPI checklist: respond to monitor DPI changes.
-            let scale_handler =
-                TypedEventHandler::<mxc::SwapChainPanel, IInspectable>::new(move |sender, _args| {
+            let scale_handler = TypedEventHandler::<mxc::SwapChainPanel, IInspectable>::new(
+                move |sender, _args| {
                     if let Some(panel) = sender {
                         let w = panel.ActualWidth().unwrap_or(0.0);
                         let h = panel.ActualHeight().unwrap_or(0.0);
@@ -2350,7 +2362,8 @@ fn build_player_page(
                         player::update_viewport(w, h, sx, sy);
                     }
                     Ok(())
-                });
+                },
+            );
             let _ = playback_panel.CompositionScaleChanged(&scale_handler);
 
             let sx = playback_panel.CompositionScaleX().unwrap_or(1.0);
@@ -2734,27 +2747,27 @@ fn build_player_page(
         let _ = esc_accel.SetKey(VirtualKey::Escape);
         let _ = esc_accel.SetModifiers(VirtualKeyModifiers::None);
         let store_esc = Arc::clone(store);
-        let esc_handler =
-            TypedEventHandler::<KeyboardAccelerator, KeyboardAcceleratorInvokedEventArgs>::new(
-                move |_sender, args| {
-                    let exited_fs = UI.with(|ui| {
-                        ui.borrow()
-                            .as_ref()
-                            .and_then(|h| h.app_window.as_ref())
-                            .map(exit_fullscreen_if_active)
-                            .unwrap_or(false)
-                    });
-                    if !exited_fs {
-                        PLAYER_UI.with(|slot| *slot.borrow_mut() = None);
-                        player::shutdown();
-                        store_esc.dispatch(AppAction::ClosePlayer);
-                    }
-                    if let Some(args) = args {
-                        let _ = args.SetHandled(true);
-                    }
-                    Ok(())
-                },
-            );
+        let esc_handler = TypedEventHandler::<
+            KeyboardAccelerator,
+            KeyboardAcceleratorInvokedEventArgs,
+        >::new(move |_sender, args| {
+            let exited_fs = UI.with(|ui| {
+                ui.borrow()
+                    .as_ref()
+                    .and_then(|h| h.app_window.as_ref())
+                    .map(exit_fullscreen_if_active)
+                    .unwrap_or(false)
+            });
+            if !exited_fs {
+                PLAYER_UI.with(|slot| *slot.borrow_mut() = None);
+                player::shutdown();
+                store_esc.dispatch(AppAction::ClosePlayer);
+            }
+            if let Some(args) = args {
+                let _ = args.SetHandled(true);
+            }
+            Ok(())
+        });
         let _ = esc_accel.Invoked(&esc_handler);
         if let Ok(list) = root.KeyboardAccelerators() {
             let _ = list.Append(&esc_accel);

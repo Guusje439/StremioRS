@@ -38,12 +38,17 @@ jobs:
         with:
           key: windows-msix
 
-      - name: Check formatting, tests, and Windows target
+      - name: Check formatting
         shell: pwsh
-        run: |
-          cargo fmt --all -- --check
-          cargo test -p stremio-core-rs --target x86_64-pc-windows-msvc
-          cargo check --workspace --target x86_64-pc-windows-msvc
+        run: cargo fmt --all -- --check
+
+      - name: Run core unit tests
+        shell: pwsh
+        run: cargo test -p stremio-core-rs --target x86_64-pc-windows-msvc
+
+      - name: Check workspace compilation
+        shell: pwsh
+        run: cargo check --workspace --target x86_64-pc-windows-msvc
 
       - name: Build release executable
         shell: pwsh
