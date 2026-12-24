@@ -1,5 +1,5 @@
 use crate::addon::AddonTransport;
-use crate::catalog::Catalog;
+use crate::catalog::{Catalog, CatalogItem};
 use crate::library::LibraryItem;
 use crate::meta::{parse_stremio_protocol_uri, MetaDetail, Stream};
 use crate::storage::{default_state_path, load_state, save_state, AppPreferences, PersistedState};
@@ -25,7 +25,10 @@ pub struct AppState {
     pub catalogs: Vec<Catalog>,
     pub discover_catalogs: Vec<Catalog>,
     pub discover_type: String,
+    pub discover_catalog_id: Option<String>,
     pub discover_genre: Option<String>,
+    pub discover_preview: Option<CatalogItem>,
+    pub library_filter: String,
     pub search_catalogs: Vec<Catalog>,
     pub selected_meta: Option<MetaDetail>,
     pub selected_season: Option<i32>,
@@ -51,7 +54,10 @@ impl Default for AppState {
             catalogs: Vec::new(),
             discover_catalogs: Vec::new(),
             discover_type: "movie".to_string(),
+            discover_catalog_id: None,
             discover_genre: None,
+            discover_preview: None,
+            library_filter: "all".to_string(),
             search_catalogs: Vec::new(),
             selected_meta: None,
             selected_season: None,
@@ -78,10 +84,44 @@ impl AppState {
             .collect()
     }
 
+    pub fn filtered_library_items(&self) -> Vec<&LibraryItem> {
+        self.library
+            .iter()
+            .filter(|item| {
+                item.is_active()
+                    && (self.library_filter == "all"
+                        || item.r#type.eq_ignore_ascii_case(&self.library_filter))
+            })
+            .collect()
+    }
+
     pub fn is_in_library(&self, id: &str) -> bool {
         self.library
             .iter()
             .any(|item| item.id == id && item.is_active())
+    }
+
+    pub fn available_discover_catalogs(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        for addon in &self.addons {
+            for cat in &addon.manifest.catalogs {
+                if cat.r#type != self.discover_type {
+                    continue;
+                }
+                let requires_search = cat
+                    .extra
+                    .iter()
+                    .any(|e| e.is_required && e.name == "search");
+                if requires_search {
+                    continue;
+                }
+                if !out.iter().any(|(id, _)| id == &cat.id) {
+                    let label = cat.name.clone().unwrap_or_else(|| cat.id.clone());
+                    out.push((cat.id.clone(), label));
+                }
+            }
+        }
+        out
     }
 
     pub fn available_discover_genres(&self) -> Vec<String> {
@@ -90,6 +130,11 @@ impl AppState {
             for cat in &addon.manifest.catalogs {
                 if cat.r#type != self.discover_type {
                     continue;
+                }
+                if let Some(target_id) = &self.discover_catalog_id {
+                    if &cat.id != target_id {
+                        continue;
+                    }
                 }
                 for extra in &cat.extra {
                     if extra.name == "genre" {
@@ -124,8 +169,11 @@ pub enum View {
     Board,
     Discover,
     Library,
+    Calendar,
+    Addons,
     Search,
     Detail,
+    Player,
     Settings,
 }
 
@@ -147,9 +195,16 @@ pub enum AppAction {
     RefreshBoard,
     LoadDiscover {
         media_type: String,
+        catalog_id: Option<String>,
         genre: Option<String>,
     },
+    SelectDiscoverPreview {
+        item: CatalogItem,
+    },
     LoadLibrary,
+    SetLibraryFilter {
+        filter: String,
+    },
     ToggleLibraryItem {
         meta: MetaDetail,
     },
@@ -174,6 +229,10 @@ pub enum AppAction {
     SelectStream {
         stream: Stream,
     },
+    PlayStream {
+        stream: Stream,
+    },
+    ClosePlayer,
     AddAddon {
         manifest_url: String,
     },
@@ -256,7 +315,7 @@ impl AppStore {
         });
     }
 
-    /// Updates visible state and bumps `content_rev` so the UI knows to re-render the active view.
+    /// Updates visible state and bumps `content_rev` so the UI re-renders the active view.
     fn update_content<F: FnOnce(&mut AppState)>(&self, f: F) {
         let snapshot = {
             let mut state = self.state.write();
@@ -270,7 +329,7 @@ impl AppStore {
         }
     }
 
-    /// Updates chrome-only fields (`status`, `loading`, `error`, preferences) without forcing a full XAML tree rebuild.
+    /// Updates chrome-only fields (`status`, `loading`, `error`, window size) without rebuilding the page tree.
     fn update_status<F: FnOnce(&mut AppState)>(&self, f: F) {
         let snapshot = {
             let mut state = self.state.write();
@@ -308,10 +367,22 @@ impl AppStore {
                 self.api.clear_cache();
                 self.load_board().await?;
             }
-            AppAction::LoadDiscover { media_type, genre } => {
-                self.load_discover(media_type, genre).await?
+            AppAction::LoadDiscover {
+                media_type,
+                catalog_id,
+                genre,
+            } => self.load_discover(media_type, catalog_id, genre).await?,
+            AppAction::SelectDiscoverPreview { item } => {
+                self.update_content(|s| {
+                    s.discover_preview = Some(item);
+                });
             }
             AppAction::LoadLibrary => self.load_library().await?,
+            AppAction::SetLibraryFilter { filter } => {
+                self.update_content(|s| {
+                    s.library_filter = filter;
+                });
+            }
             AppAction::ToggleLibraryItem { meta } => self.toggle_library_item(meta).await?,
             AppAction::Search { query } => self.search(query).await?,
             AppAction::OpenDetail { r#type, id } => self.open_detail(r#type, id).await?,
@@ -324,7 +395,26 @@ impl AppStore {
                 let label = stream.display_title();
                 self.update_content(|s| {
                     s.active_stream = Some(stream);
+                    s.status = format!("Selected: {label}");
+                });
+            }
+            AppAction::PlayStream { stream } => {
+                let label = stream.display_title();
+                self.update_content(|s| {
+                    s.active_stream = Some(stream);
+                    s.navigate_to(View::Player);
                     s.status = format!("Playing: {label}");
+                });
+            }
+            AppAction::ClosePlayer => {
+                self.update_content(|s| {
+                    s.active_stream = None;
+                    if let Some(prev) = s.nav_history.pop() {
+                        s.active_view = prev;
+                    } else {
+                        s.active_view = View::Detail;
+                    }
+                    s.status = "Playback stopped".to_string();
                 });
             }
             AppAction::AddAddon { manifest_url } => self.add_addon(manifest_url).await?,
@@ -376,6 +466,9 @@ impl AppStore {
                 if let Some(target) = prev {
                     self.update_content(|s| {
                         s.nav_history.pop();
+                        if s.active_view == View::Player {
+                            s.active_stream = None;
+                        }
                         s.active_view = target;
                     });
                 }
@@ -500,14 +593,14 @@ impl AppStore {
         if switched_view {
             self.update_content(|s| {
                 s.loading = true;
-                s.status = "Loading catalogs...".to_string();
+                s.status = "Loading Board...".to_string();
                 s.error = None;
                 s.navigate_to(View::Board);
             });
         } else {
             self.update_status(|s| {
                 s.loading = true;
-                s.status = "Loading catalogs...".to_string();
+                s.status = "Loading Board...".to_string();
                 s.error = None;
             });
         }
@@ -561,14 +654,24 @@ impl AppStore {
         Ok(())
     }
 
-    async fn load_discover(&self, media_type: String, genre: Option<String>) -> Result<()> {
+    async fn load_discover(
+        &self,
+        media_type: String,
+        catalog_id: Option<String>,
+        genre: Option<String>,
+    ) -> Result<()> {
+        let cleaned_catalog = catalog_id
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty());
         let cleaned_genre = genre
             .map(|g| g.trim().to_string())
             .filter(|g| !g.is_empty() && !g.eq_ignore_ascii_case("All"));
+
         self.update_content(|s| {
             s.loading = true;
             s.navigate_to(View::Discover);
             s.discover_type = media_type.clone();
+            s.discover_catalog_id = cleaned_catalog.clone();
             s.discover_genre = cleaned_genre.clone();
             s.status = match &cleaned_genre {
                 Some(g) => format!("Discovering {media_type} ({g})..."),
@@ -586,6 +689,11 @@ impl AppStore {
                 .iter()
                 .filter(|c| c.r#type == media_type)
             {
+                if let Some(target_cat) = &cleaned_catalog {
+                    if &cat.id != target_cat {
+                        continue;
+                    }
+                }
                 let supports_genre = cat.extra.iter().any(|e| e.name == "genre");
                 let requires_other = cat
                     .extra
@@ -629,9 +737,11 @@ impl AppStore {
         }
         ordered.sort_by_key(|(idx, _)| *idx);
         let catalogs: Vec<Catalog> = ordered.into_iter().map(|(_, c)| c).collect();
+        let first_preview = catalogs.first().and_then(|c| c.items.first()).cloned();
 
         self.update_content(|s| {
             s.discover_catalogs = catalogs;
+            s.discover_preview = first_preview;
             s.loading = false;
             s.status = if s.discover_catalogs.is_empty() {
                 "No discover items found".to_string()
@@ -664,7 +774,7 @@ impl AppStore {
         } else {
             self.update_status(|s| {
                 s.loading = false;
-                s.status = format!("Local library ({} items)", s.active_library_items().len());
+                s.status = format!("Library ({} items)", s.active_library_items().len());
             });
         }
         Ok(())
@@ -705,6 +815,16 @@ impl AppStore {
 
     async fn search(&self, query: String) -> Result<()> {
         let q = query.trim().to_string();
+
+        // Match default Stremio's "Search or paste link" bar behavior:
+        // pasting a `stremio://` or `manifest.json` URL installs the addon directly.
+        if let Some(manifest_url) = parse_stremio_protocol_uri(&q) {
+            return self.add_addon(manifest_url).await;
+        }
+        if (q.starts_with("http://") || q.starts_with("https://")) && q.ends_with("manifest.json") {
+            return self.add_addon(q).await;
+        }
+
         self.update_content(|s| {
             s.loading = true;
             s.status = format!("Searching for \"{}\"...", q);
@@ -996,7 +1116,8 @@ mod tests {
 
     #[tokio::test]
     async fn navigation_history_and_content_rev_behave_efficiently() {
-        let dir = std::env::temp_dir().join(format!("stremio-rs-nav-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("stremio-rs-nav-test-{}", std::process::id()));
         let path = dir.join("state.json");
         let _ = std::fs::remove_dir_all(&dir);
 
@@ -1005,17 +1126,12 @@ mod tests {
         let rev0 = store.snapshot().content_rev;
         assert!(!store.snapshot().can_go_back());
 
-        // Status-only updates must NOT bump content_rev (prevents full XAML rebuilds).
         store.update_status(|s| s.status = "Working...".to_string());
         assert_eq!(store.snapshot().content_rev, rev0);
 
-        // View navigation bumps content_rev and records history.
-        store
-            .handle(AppAction::SetView(View::Discover))
-            .await
-            .unwrap();
+        store.handle(AppAction::SetView(View::Addons)).await.unwrap();
         let snap1 = store.snapshot();
-        assert_eq!(snap1.active_view, View::Discover);
+        assert_eq!(snap1.active_view, View::Addons);
         assert!(snap1.can_go_back());
         assert!(snap1.content_rev > rev0);
 
@@ -1028,7 +1144,7 @@ mod tests {
     }
 
     #[test]
-    fn available_discover_genres_deduplicates_options() {
+    fn available_discover_genres_and_catalogs_deduplicate() {
         let state = AppState {
             discover_type: "movie".to_string(),
             addons: vec![AddonTransport::new(
@@ -1070,6 +1186,13 @@ mod tests {
             ..Default::default()
         };
 
+        assert_eq!(
+            state.available_discover_catalogs(),
+            vec![
+                ("top".to_string(), "Popular".to_string()),
+                ("imdbRating".to_string(), "Featured".to_string()),
+            ]
+        );
         assert_eq!(
             state.available_discover_genres(),
             vec!["Action", "Sci-Fi", "Drama"]

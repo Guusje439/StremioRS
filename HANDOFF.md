@@ -31,13 +31,15 @@
 - `785af8f` — Add automated Windows MSIX installer build (`packaging/`, `windows-installer.yml`)
 - `77010cf` — Fix Windows CI checkout ref
 - `e94f1fb` — Configure SHA-256 Git in Windows CI (note: CI run `51462580425` compiled Rust cleanly but failed in `build-msix.ps1` line 60 when sorting non-version SDK folders like `x64` as `[version]`)
-- **Current Uncommitted Work** (ready to commit & push):
-  - Fixed `packaging/build-msix.ps1` SDK folder filtering (`^\d+\.\d+\.\d+\.\d+$` + checking `makeappx.exe` & `signtool.exe`).
+- **Current State** (Default Stremio Windows layout + WinUI 3 + Mica + DirectX 12):
+  - Fixed `packaging/build-msix.ps1` SDK folder filtering (`^\d+\.\d+\.\d+\.\d+$` + checking `makeappx.exe` & `signtool.exe`) and `packaging/AppxManifest.xml` schema (`MinVersion` on `PackageDependency` + valid `<Extensions>` block with `stremio://` protocol activation).
   - Fixed packaged MSIX startup crash in `crates/app/src/main.rs` by skipping unpackaged `MddBootstrapInitialize2` when `GetCurrentPackageFullName` detects MSIX package identity, and added `SetCurrentProcessExplicitAppUserModelID("Guusje439.StremioRS")` + `stremio://` launch URI handling.
-  - Added authentic Windows 11 **Mica / Mica Alt** backdrop + `AppWindow` tall title bar, icon, display-centered persisted sizing, native fullscreen toggle, and Fluent `NavigationView` shell with Back stack & `Segoe UI Variable` typography (`crates/app/src/mica.rs`, `crates/app/src/ui.rs`).
-  - Added native **DirectX 12 (`ID3D12Device` + `ID3D12CommandQueue` + `IDXGISwapChain3` + `ID3D12Fence`) + D3D11On12 zero-copy Windows Media Foundation** embedded video playback (`crates/app/src/dx12.rs`, `crates/app/src/player.rs`) with **System Media Transport Controls (SMTC)** integration, plus optional local Stremio streaming server support (`http://127.0.0.1:11470`) for torrent `infoHash` streams.
-  - Optimized performance across both crates: concurrent `tokio::task::JoinSet` fetches, HTTP connection pooling + in-memory TTL cache, `content_rev` differential UI updates (no XAML tree rebuild on status/loading ticks), bounded `BitmapImage` cache with `SetDecodePixelWidth` (~95% lower poster RAM), and `[profile.release]` thin LTO + symbol stripping.
-  - Registered `stremio://` protocol activation in `packaging/AppxManifest.xml` and added 13 unit tests in `crates/core`.
+  - Built the **default Stremio Windows desktop layout** natively in WinUI 3 + Windows 11 **Mica / Mica Alt** (`crates/app/src/mica.rs`, `crates/app/src/ui.rs`):
+    - Tall Windows 11 Mica top bar with purple StremioRS emblem, Back button, centered `"Search or paste link"` bar (also installs `stremio://` & `manifest.json` URLs), Fullscreen toggle, and Account button.
+    - Slim 84px left vertical icon rail (**Board**, **Discover**, **Library**, **Calendar**, **Addons**, and bottom **Settings**) with Stremio purple active indicator.
+    - **Board** (Continue Watching landscape cards with progress bars + addon catalog carousels with `See All >`), **Discover** (Type/Catalog/Genre filters + Poster Grid + 330px right **Live Meta Preview Sidebar**), **Library** (type filter tabs + local/remote sync), **Calendar**, dedicated **Addons** manager, **Detail** (full-bleed backdrop + 2-column split: Meta/Episodes left, Streams panel right), and dedicated cinema **`View::Player`**.
+  - Built native **DirectX 12 (`ID3D12Device` + `ID3D12CommandQueue` + `IDXGISwapChain3` + `ID3D12Fence`) + D3D11On12 zero-copy Windows Media Foundation** embedded video playback (`crates/app/src/dx12.rs`, `crates/app/src/player.rs`) with **System Media Transport Controls (SMTC)** integration and configurable local Stremio streaming server support (`http://127.0.0.1:11470`).
+  - Optimized performance across both crates: concurrent `tokio::task::JoinSet` fetches, HTTP connection pooling + in-memory TTL cache, `content_rev` differential UI updates, bounded `BitmapImage` cache with `SetDecodePixelWidth` (~95% lower poster RAM), and `[profile.release]` thin LTO + symbol stripping.
 
 ---
 

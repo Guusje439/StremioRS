@@ -3,8 +3,7 @@
   xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
   xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
-  xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
-  IgnorableNamespaces="uap rescap desktop">
+  IgnorableNamespaces="uap rescap">
   <Identity
     Name="Guusje439.StremioRS"
     Publisher="CN=StremioRS"
@@ -13,7 +12,7 @@
   <Properties>
     <DisplayName>StremioRS</DisplayName>
     <PublisherDisplayName>StremioRS Contributors</PublisherDisplayName>
-    <Description>A native Rust Stremio client for Windows 11.</Description>
+    <Description>A native Rust Stremio client for Windows 11 with WinUI 3, Mica, and DirectX 12.</Description>
     <Logo>Assets\StoreLogo.png</Logo>
   </Properties>
   <Resources>
@@ -23,7 +22,7 @@
     <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.22000.0" MaxVersionTested="10.0.26100.0" />
     <PackageDependency
       Name="Microsoft.WindowsAppRuntime.1.8"
-      MinimumVersion="8000.0.0.0"
+      MinVersion="8000.0.0.0"
       Publisher="CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US" />
   </Dependencies>
   <Applications>
@@ -33,15 +32,14 @@
       EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements
         DisplayName="StremioRS"
-        Description="A native Rust Stremio client for Windows 11."
+        Description="A native Rust Stremio client for Windows 11 with WinUI 3, Mica, and DirectX 12."
         Square150x150Logo="Assets\Square150x150Logo.png"
         Square44x44Logo="Assets\Square44x44Logo.png"
         BackgroundColor="transparent" />
-      <desktop:Extension Category="windows.fullTrustProcess" />
       <Extensions>
         <uap:Extension Category="windows.protocol">
           <uap:Protocol Name="stremio">
-            <uap:DisplayName>StremioRS Addon &amp; Stream Link</uap:DisplayName>
+            <uap:DisplayName>StremioRS Link</uap:DisplayName>
           </uap:Protocol>
         </uap:Extension>
       </Extensions>

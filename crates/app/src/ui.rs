@@ -6,6 +6,7 @@ use crate::player;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
+use stremio_core_rs::addon::AddonResource;
 use stremio_core_rs::{AppAction, AppState, AppStore, CatalogItem, LibraryItem, Stream, View};
 use windows::core::{implement, IInspectable, Interface, Result, HSTRING};
 use windows::Foundation::TypedEventHandler;
@@ -35,18 +36,24 @@ const FONT_SEMIBOLD: FontWeight = FontWeight { Weight: 600 };
 const FONT_BOLD: FontWeight = FontWeight { Weight: 700 };
 const MAX_IMAGE_CACHE: usize = 256;
 
-// Translucent Fluent surface layers tuned for native Windows 11 Mica / Mica Alt.
+// Default Stremio purple/deep-slate palette adapted as translucent Windows 11 Mica surfaces.
 const SURFACE_TRANSPARENT: u32 = 0x00_00_00_00;
-const SURFACE_CARD: u32 = 0x7A_1C_1E_27;
-const SURFACE_CARD_ACTIVE: u32 = 0xA8_2A_2E_42;
-const SURFACE_POSTER_FALLBACK: u32 = 0xCC_24_26_30;
-const SURFACE_HERO_SCRIM: u32 = 0xB8_0B_0C_12;
-const BORDER_SUBTLE: u32 = 0x26_FF_FF_FF;
-const BORDER_ACCENT: u32 = 0xCC_7C_6A_FF;
-const TEXT_PRIMARY: u32 = 0xFF_F5_F5_F7;
-const TEXT_SECONDARY: u32 = 0xFF_B4_B7_C2;
-const TEXT_MUTED: u32 = 0xFF_8D_91_9E;
-const ACCENT_PILL: u32 = 0x44_7C_6A_FF;
+const SURFACE_TOPBAR: u32 = 0x36_0E_0D_18;
+const SURFACE_RAIL: u32 = 0x4C_10_0F_1B;
+const SURFACE_CARD: u32 = 0x7A_18_17_26;
+const SURFACE_CARD_ELEVATED: u32 = 0x9E_1D_1B_2E;
+const SURFACE_CARD_ACTIVE: u32 = 0xB0_2B_25_4A;
+const SURFACE_POSTER_FALLBACK: u32 = 0xCC_20_1E_30;
+const SURFACE_HERO_SCRIM: u32 = 0xC4_0B_0A_14;
+const SURFACE_PLAYER_BAR: u32 = 0xCC_0C_0B_14;
+const BORDER_SUBTLE: u32 = 0x22_FF_FF_FF;
+const BORDER_ACCENT: u32 = 0xE6_7B_5B_F5;
+const STREMIO_PURPLE: u32 = 0xFF_7B_5B_F5;
+const STREMIO_PURPLE_SOFT: u32 = 0x40_7B_5B_F5;
+const STREMIO_GREEN: u32 = 0xFF_22_B3_65;
+const TEXT_PRIMARY: u32 = 0xFF_F5_F5_FA;
+const TEXT_SECONDARY: u32 = 0xFF_B6_B4_C8;
+const TEXT_MUTED: u32 = 0xFF_86_84_9A;
 
 #[implement(IApplicationOverrides, IXamlMetadataProvider)]
 pub struct App {
@@ -59,20 +66,23 @@ struct UiHandles {
     window: Window,
     app_window: Option<AppWindow>,
     backdrop: Option<BackdropController>,
+    rail_host: mxc::Border,
+    rail_stack: mxc::StackPanel,
+    rail_settings_host: mxc::Grid,
+    back_btn: mxc::Button,
     content: mxc::Grid,
     loading_bar: mxc::ProgressBar,
     error_bar: mxc::InfoBar,
     status_text: mxc::TextBlock,
     search_box: mxc::AutoSuggestBox,
-    nav: mxc::NavigationView,
     store: Arc<AppStore>,
     last_rendered_rev: u64,
-    syncing_nav: bool,
 }
 
 thread_local! {
     static UI: RefCell<Option<UiHandles>> = RefCell::new(None);
-    static IMAGE_CACHE: RefCell<HashMap<(String, i32), mxm::Imaging::BitmapImage>> = RefCell::new(HashMap::new());
+    static IMAGE_CACHE: RefCell<HashMap<(String, i32), mxm::Imaging::BitmapImage>> =
+        RefCell::new(HashMap::new());
 }
 
 impl App {
@@ -115,33 +125,37 @@ impl IApplicationOverrides_Impl for App {
 
         let (
             root,
-            drag_bar,
+            drag_region,
+            rail_host,
+            rail_stack,
+            rail_settings_host,
+            back_btn,
             content,
             loading_bar,
             error_bar,
             status_text,
             search_box,
-            nav,
             dispatcher_queue,
-        ) = build_xaml(&window, backdrop.is_some(), &self.store)?;
+        ) = build_shell(&window, backdrop.is_some(), &self.store)?;
         window.SetContent(&root)?;
-        let _ = window.SetTitleBar(&drag_bar);
+        let _ = window.SetTitleBar(&drag_region);
 
         let handles = UiHandles {
             window: window.clone(),
             app_window,
             backdrop,
+            rail_host,
+            rail_stack,
+            rail_settings_host,
+            back_btn,
             content,
             loading_bar,
             error_bar,
             status_text,
             search_box,
-            nav,
             store: Arc::clone(&self.store),
             last_rendered_rev: 0,
-            syncing_nav: false,
         };
-        wire_nav(&handles)?;
         wire_search(&handles)?;
         UI.with(|ui| *ui.borrow_mut() = Some(handles));
 
@@ -206,19 +220,23 @@ impl IXamlMetadataProvider_Impl for App {
     }
 }
 
-fn build_xaml(
+#[allow(clippy::type_complexity)]
+fn build_shell(
     window: &Window,
     has_mica: bool,
     store: &Arc<AppStore>,
 ) -> Result<(
     mxc::Grid,
     mxc::Grid,
+    mxc::Border,
+    mxc::StackPanel,
+    mxc::Grid,
+    mxc::Button,
     mxc::Grid,
     mxc::ProgressBar,
     mxc::InfoBar,
     mxc::TextBlock,
     mxc::AutoSuggestBox,
-    mxc::NavigationView,
     DispatcherQueue,
 )> {
     let root = mxc::Grid::new()?;
@@ -226,14 +244,14 @@ fn build_xaml(
     let root_bg = if has_mica {
         SURFACE_TRANSPARENT
     } else {
-        0xFF_0F_10_14
+        0xFF_0E_0D_16
     };
     root.SetBackground(&solid_brush(root_bg)?)?;
 
     let row_defs = root.RowDefinitions()?;
-    let title_row = mxc::RowDefinition::new()?;
-    title_row.SetHeight(mux::GridLength {
-        Value: 48.0,
+    let top_row = mxc::RowDefinition::new()?;
+    top_row.SetHeight(mux::GridLength {
+        Value: 54.0,
         GridUnitType: mux::GridUnitType::Pixel,
     })?;
     let body_row = mxc::RowDefinition::new()?;
@@ -241,104 +259,254 @@ fn build_xaml(
         Value: 1.0,
         GridUnitType: mux::GridUnitType::Star,
     })?;
-    row_defs.Append(&title_row)?;
+    row_defs.Append(&top_row)?;
     row_defs.Append(&body_row)?;
 
-    // Native tall Windows 11 Mica drag title bar
-    let title_bar = mxc::Grid::new()?;
-    title_bar.SetBackground(&solid_brush(SURFACE_TRANSPARENT)?)?;
-    mxc::Grid::SetRow(&title_bar, 0)?;
+    // Top Bar matching Default Stremio Windows App (Brand + Back | Centered Search | Fullscreen + Account + Win11 Captions)
+    let top_bar_border = mxc::Border::new()?;
+    top_bar_border.SetBackground(&solid_brush(SURFACE_TOPBAR)?)?;
+    top_bar_border.SetBorderBrush(&solid_brush(BORDER_SUBTLE)?)?;
+    top_bar_border.SetBorderThickness(mux::Thickness {
+        Left: 0.0,
+        Top: 0.0,
+        Right: 0.0,
+        Bottom: 1.0,
+    })?;
+    mxc::Grid::SetRow(&top_bar_border, 0)?;
 
-    let title_cols = title_bar.ColumnDefinitions()?;
+    let top_bar = mxc::Grid::new()?;
+    let top_cols = top_bar.ColumnDefinitions()?;
     for (val, unit) in [
-        (230.0, mux::GridUnitType::Pixel),
-        (1.0, mux::GridUnitType::Star),
-        (160.0, mux::GridUnitType::Pixel),
+        (84.0, mux::GridUnitType::Pixel),  // Emblem aligned over left rail
+        (170.0, mux::GridUnitType::Pixel), // Back + StremioRS title
+        (1.0, mux::GridUnitType::Star),    // Centered Search bar + drag area
+        (180.0, mux::GridUnitType::Pixel), // Status + Fullscreen + Account icons
+        (150.0, mux::GridUnitType::Pixel), // Native Windows 11 Min/Max/Close reserve
     ] {
         let cd = mxc::ColumnDefinition::new()?;
         cd.SetWidth(mux::GridLength {
             Value: val,
             GridUnitType: unit,
         })?;
-        title_cols.Append(&cd)?;
+        top_cols.Append(&cd)?;
     }
 
-    let brand_row = mxc::StackPanel::new()?;
-    brand_row.SetOrientation(mxc::Orientation::Horizontal)?;
-    brand_row.SetSpacing(10.0)?;
-    brand_row.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
-    brand_row.SetMargin(mux::Thickness {
-        Left: 18.0,
+    // Dedicated drag strip occupying the title bar background
+    let drag_region = mxc::Grid::new()?;
+    drag_region.SetBackground(&solid_brush(SURFACE_TRANSPARENT)?)?;
+    mxc::Grid::SetColumn(&drag_region, 4)?;
+    top_bar.Children()?.Append(&drag_region)?;
+
+    // Col 0: StremioRS purple emblem
+    let emblem_btn = mxc::Button::new()?;
+    emblem_btn.SetWidth(36.0)?;
+    emblem_btn.SetHeight(36.0)?;
+    emblem_btn.SetPadding(mux::Thickness {
+        Left: 0.0,
+        Top: 0.0,
+        Right: 0.0,
+        Bottom: 0.0,
+    })?;
+    emblem_btn.SetCornerRadius(corner_radius(10.0))?;
+    emblem_btn.SetBackground(&solid_brush(STREMIO_PURPLE)?)?;
+    emblem_btn.SetBorderThickness(mux::Thickness {
+        Left: 0.0,
+        Top: 0.0,
+        Right: 0.0,
+        Bottom: 0.0,
+    })?;
+    emblem_btn.SetHorizontalAlignment(mux::HorizontalAlignment::Center)?;
+    emblem_btn.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+    let emblem_icon = mxc::SymbolIcon::CreateInstanceWithSymbol(mxc::Symbol::Play)?;
+    emblem_btn.SetContent(&emblem_icon)?;
+    let store_home = Arc::clone(store);
+    let home_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+        store_home.dispatch(AppAction::SetView(View::Board));
+        Ok(())
+    });
+    emblem_btn.Click(&home_handler)?;
+    mxc::Grid::SetColumn(&emblem_btn, 0)?;
+    top_bar.Children()?.Append(&emblem_btn)?;
+
+    // Col 1: Back button + StremioRS label
+    let left_nav = mxc::StackPanel::new()?;
+    left_nav.SetOrientation(mxc::Orientation::Horizontal)?;
+    left_nav.SetSpacing(10.0)?;
+    left_nav.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+    left_nav.SetMargin(mux::Thickness {
+        Left: 8.0,
         Top: 0.0,
         Right: 0.0,
         Bottom: 0.0,
     })?;
 
-    let brand_dot = mxc::Border::new()?;
-    brand_dot.SetWidth(10.0)?;
-    brand_dot.SetHeight(10.0)?;
-    brand_dot.SetCornerRadius(corner_radius(5.0))?;
-    brand_dot.SetBackground(&solid_brush(BORDER_ACCENT)?)?;
-    brand_dot.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
-    brand_row.Children()?.Append(&brand_dot)?;
-
-    let title = styled_text("StremioRS", 14.0, TEXT_PRIMARY, Some(FONT_SEMIBOLD))?;
-    title.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
-    brand_row.Children()?.Append(&title)?;
-
-    mxc::Grid::SetColumn(&brand_row, 0)?;
-    title_bar.Children()?.Append(&brand_row)?;
-
-    let status_text = styled_text("Starting StremioRS...", 12.0, TEXT_MUTED, None)?;
-    status_text.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
-    status_text.SetMargin(mux::Thickness {
-        Left: 8.0,
+    let back_btn = mxc::Button::new()?;
+    back_btn.SetWidth(34.0)?;
+    back_btn.SetHeight(34.0)?;
+    back_btn.SetPadding(mux::Thickness {
+        Left: 0.0,
         Top: 0.0,
-        Right: 12.0,
+        Right: 0.0,
         Bottom: 0.0,
     })?;
-    mxc::Grid::SetColumn(&status_text, 1)?;
-    title_bar.Children()?.Append(&status_text)?;
+    back_btn.SetCornerRadius(corner_radius(17.0))?;
+    back_btn.SetBackground(&solid_brush(SURFACE_CARD)?)?;
+    back_btn.SetBorderBrush(&solid_brush(BORDER_SUBTLE)?)?;
+    back_btn.SetContent(&mxc::SymbolIcon::CreateInstanceWithSymbol(
+        mxc::Symbol::Back,
+    )?)?;
+    back_btn.SetIsEnabled(false)?;
+    let store_back = Arc::clone(store);
+    let back_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+        store_back.dispatch(AppAction::GoBack);
+        Ok(())
+    });
+    back_btn.Click(&back_handler)?;
+    left_nav.Children()?.Append(&back_btn)?;
 
-    root.Children()?.Append(&title_bar)?;
+    let brand_title = styled_text("StremioRS", 16.0, TEXT_PRIMARY, Some(FONT_BOLD))?;
+    brand_title.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+    left_nav.Children()?.Append(&brand_title)?;
 
-    // Native Windows 11 NavigationView wrapping content directly (responsive Auto pane + Back button + Search)
-    let nav = mxc::NavigationView::new()?;
-    mxc::Grid::SetRow(&nav, 1)?;
-    nav.SetIsBackButtonVisible(mxc::NavigationViewBackButtonVisible::Visible)?;
-    nav.SetIsBackEnabled(false)?;
-    nav.SetIsSettingsVisible(true)?;
-    nav.SetPaneDisplayMode(mxc::NavigationViewPaneDisplayMode::Auto)?;
-    nav.SetIsPaneToggleButtonVisible(true)?;
-    nav.SetOpenPaneLength(230.0)?;
-    nav.SetBackground(&solid_brush(SURFACE_TRANSPARENT)?)?;
+    mxc::Grid::SetColumn(&left_nav, 1)?;
+    top_bar.Children()?.Append(&left_nav)?;
 
+    // Col 2: Stremio's iconic centered Search or paste link bar
     let search_box = mxc::AutoSuggestBox::new()?;
-    search_box.SetPlaceholderText(&h("Search StremioRS..."))?;
+    search_box.SetPlaceholderText(&h("Search or paste link"))?;
     search_box.SetQueryIcon(&mxc::SymbolIcon::CreateInstanceWithSymbol(
         mxc::Symbol::Find,
     )?)?;
-    nav.SetAutoSuggestBox(&search_box)?;
+    search_box.SetWidth(420.0)?;
+    search_box.SetMaxWidth(460.0)?;
+    search_box.SetHorizontalAlignment(mux::HorizontalAlignment::Center)?;
+    search_box.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+    mxc::Grid::SetColumn(&search_box, 2)?;
+    top_bar.Children()?.Append(&search_box)?;
 
-    let menu = nav.MenuItems()?;
-    menu.Append(&nav_item("Board", mxc::Symbol::Home, "board")?)?;
-    menu.Append(&nav_item("Discover", mxc::Symbol::ViewAll, "discover")?)?;
-    menu.Append(&nav_item("Library", mxc::Symbol::Library, "library")?)?;
-    menu.Append(&nav_item("Search", mxc::Symbol::Find, "search")?)?;
-    if let Some(first) = menu
-        .GetAt(0)
-        .ok()
-        .and_then(|o| o.cast::<mxc::NavigationViewItem>().ok())
-    {
-        nav.SetSelectedItem(&first)?;
-    }
+    // Col 3: Compact status + Fullscreen + Account buttons
+    let right_actions = mxc::StackPanel::new()?;
+    right_actions.SetOrientation(mxc::Orientation::Horizontal)?;
+    right_actions.SetSpacing(8.0)?;
+    right_actions.SetHorizontalAlignment(mux::HorizontalAlignment::Right)?;
+    right_actions.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+    right_actions.SetMargin(mux::Thickness {
+        Left: 0.0,
+        Top: 0.0,
+        Right: 8.0,
+        Bottom: 0.0,
+    })?;
 
-    // Content shell hosted inside NavigationView::Content with persistent ProgressBar & InfoBar overlays
-    let content_shell = mxc::Grid::new()?;
-    let shell_rows = content_shell.RowDefinitions()?;
+    let status_text = styled_text("Ready", 11.0, TEXT_MUTED, None)?;
+    status_text.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+    status_text.SetMaxWidth(92.0)?;
+    right_actions.Children()?.Append(&status_text)?;
+
+    let fs_btn = icon_circle_button(mxc::Symbol::FullScreen)?;
+    let fs_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+        UI.with(|ui| {
+            if let Some(handles) = ui.borrow().as_ref() {
+                if let Some(app_win) = handles.app_window.as_ref() {
+                    let _ = toggle_fullscreen(app_win);
+                }
+            }
+        });
+        Ok(())
+    });
+    fs_btn.Click(&fs_handler)?;
+    right_actions.Children()?.Append(&fs_btn)?;
+
+    let acct_btn = icon_circle_button(mxc::Symbol::Contact)?;
+    let store_acct = Arc::clone(store);
+    let acct_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+        store_acct.dispatch(AppAction::SetView(View::Settings));
+        Ok(())
+    });
+    acct_btn.Click(&acct_handler)?;
+    right_actions.Children()?.Append(&acct_btn)?;
+
+    mxc::Grid::SetColumn(&right_actions, 3)?;
+    top_bar.Children()?.Append(&right_actions)?;
+
+    top_bar_border.SetChild(&top_bar)?;
+    root.Children()?.Append(&top_bar_border)?;
+
+    // Body: Slim 84px Stremio Left Rail + Main Content Workspace
+    let body = mxc::Grid::new()?;
+    mxc::Grid::SetRow(&body, 1)?;
+    let body_cols = body.ColumnDefinitions()?;
+    let rail_col = mxc::ColumnDefinition::new()?;
+    rail_col.SetWidth(mux::GridLength {
+        Value: 1.0,
+        GridUnitType: mux::GridUnitType::Auto,
+    })?;
+    let main_col = mxc::ColumnDefinition::new()?;
+    main_col.SetWidth(mux::GridLength {
+        Value: 1.0,
+        GridUnitType: mux::GridUnitType::Star,
+    })?;
+    body_cols.Append(&rail_col)?;
+    body_cols.Append(&main_col)?;
+
+    // Left slim vertical rail (Board, Discover, Library, Calendar, Addons + bottom Settings)
+    let rail_host = mxc::Border::new()?;
+    rail_host.SetWidth(84.0)?;
+    rail_host.SetBackground(&solid_brush(SURFACE_RAIL)?)?;
+    rail_host.SetBorderBrush(&solid_brush(BORDER_SUBTLE)?)?;
+    rail_host.SetBorderThickness(mux::Thickness {
+        Left: 0.0,
+        Top: 0.0,
+        Right: 1.0,
+        Bottom: 0.0,
+    })?;
+    mxc::Grid::SetColumn(&rail_host, 0)?;
+
+    let rail_grid = mxc::Grid::new()?;
+    let rail_rows = rail_grid.RowDefinitions()?;
+    let rail_top_row = mxc::RowDefinition::new()?;
+    rail_top_row.SetHeight(mux::GridLength {
+        Value: 1.0,
+        GridUnitType: mux::GridUnitType::Star,
+    })?;
+    let rail_bottom_row = mxc::RowDefinition::new()?;
+    rail_bottom_row.SetHeight(mux::GridLength {
+        Value: 1.0,
+        GridUnitType: mux::GridUnitType::Auto,
+    })?;
+    rail_rows.Append(&rail_top_row)?;
+    rail_rows.Append(&rail_bottom_row)?;
+
+    let rail_stack = mxc::StackPanel::new()?;
+    rail_stack.SetSpacing(6.0)?;
+    rail_stack.SetMargin(mux::Thickness {
+        Left: 6.0,
+        Top: 12.0,
+        Right: 6.0,
+        Bottom: 8.0,
+    })?;
+    mxc::Grid::SetRow(&rail_stack, 0)?;
+    rail_grid.Children()?.Append(&rail_stack)?;
+
+    let rail_settings_host = mxc::Grid::new()?;
+    rail_settings_host.SetMargin(mux::Thickness {
+        Left: 6.0,
+        Top: 6.0,
+        Right: 6.0,
+        Bottom: 12.0,
+    })?;
+    mxc::Grid::SetRow(&rail_settings_host, 1)?;
+    rail_grid.Children()?.Append(&rail_settings_host)?;
+
+    rail_host.SetChild(&rail_grid)?;
+    body.Children()?.Append(&rail_host)?;
+
+    // Right content stage with persistent top loading bar & dismissible InfoBar
+    let stage = mxc::Grid::new()?;
+    mxc::Grid::SetColumn(&stage, 1)?;
+    let stage_rows = stage.RowDefinitions()?;
     let bar_row = mxc::RowDefinition::new()?;
     bar_row.SetHeight(mux::GridLength {
-        Value: 4.0,
+        Value: 3.0,
         GridUnitType: mux::GridUnitType::Pixel,
     })?;
     let page_row = mxc::RowDefinition::new()?;
@@ -346,24 +514,18 @@ fn build_xaml(
         Value: 1.0,
         GridUnitType: mux::GridUnitType::Star,
     })?;
-    shell_rows.Append(&bar_row)?;
-    shell_rows.Append(&page_row)?;
+    stage_rows.Append(&bar_row)?;
+    stage_rows.Append(&page_row)?;
 
     let loading_bar = mxc::ProgressBar::new()?;
     loading_bar.SetIsIndeterminate(true)?;
     loading_bar.SetVisibility(mux::Visibility::Collapsed)?;
     mxc::Grid::SetRow(&loading_bar, 0)?;
-    content_shell.Children()?.Append(&loading_bar)?;
+    stage.Children()?.Append(&loading_bar)?;
 
     let content = mxc::Grid::new()?;
-    content.SetPadding(mux::Thickness {
-        Left: 24.0,
-        Top: 14.0,
-        Right: 24.0,
-        Bottom: 20.0,
-    })?;
     mxc::Grid::SetRow(&content, 1)?;
-    content_shell.Children()?.Append(&content)?;
+    stage.Children()?.Append(&content)?;
 
     let error_bar = mxc::InfoBar::new()?;
     error_bar.SetIsOpen(false)?;
@@ -372,7 +534,7 @@ fn build_xaml(
     error_bar.SetVerticalAlignment(mux::VerticalAlignment::Top)?;
     error_bar.SetMargin(mux::Thickness {
         Left: 24.0,
-        Top: 8.0,
+        Top: 10.0,
         Right: 24.0,
         Bottom: 0.0,
     })?;
@@ -385,94 +547,157 @@ fn build_xaml(
     );
     let _ = error_bar.Closed(&close_handler);
     mxc::Grid::SetRow(&error_bar, 1)?;
-    content_shell.Children()?.Append(&error_bar)?;
+    stage.Children()?.Append(&error_bar)?;
 
-    nav.SetContent(&content_shell)?;
-    root.Children()?.Append(&nav)?;
+    body.Children()?.Append(&stage)?;
+    root.Children()?.Append(&body)?;
 
     let dispatcher_queue = window.DispatcherQueue()?;
     Ok((
         root,
-        title_bar,
+        drag_region,
+        rail_host,
+        rail_stack,
+        rail_settings_host,
+        back_btn,
         content,
         loading_bar,
         error_bar,
         status_text,
         search_box,
-        nav,
         dispatcher_queue,
     ))
 }
 
-fn text_content(text: &str) -> Result<IInspectable> {
-    Ok(IInspectable::try_from(text)?)
+fn rebuild_rail(
+    rail_stack: &mxc::StackPanel,
+    rail_settings_host: &mxc::Grid,
+    active: View,
+    store: &Arc<AppStore>,
+) -> Result<()> {
+    rail_stack.Children()?.Clear()?;
+    rail_settings_host.Children()?.Clear()?;
+
+    let items = [
+        ("Board", mxc::Symbol::Home, View::Board),
+        ("Discover", mxc::Symbol::ViewAll, View::Discover),
+        ("Library", mxc::Symbol::Library, View::Library),
+        ("Calendar", mxc::Symbol::Calendar, View::Calendar),
+        ("Addons", mxc::Symbol::Shop, View::Addons),
+    ];
+
+    for (label, symbol, target) in items {
+        let btn = rail_button(label, symbol, active == target, target, store)?;
+        rail_stack.Children()?.Append(&btn)?;
+    }
+
+    let settings_btn = rail_button(
+        "Settings",
+        mxc::Symbol::Setting,
+        active == View::Settings,
+        View::Settings,
+        store,
+    )?;
+    rail_settings_host.Children()?.Append(&settings_btn)?;
+    Ok(())
 }
 
-fn nav_item(label: &str, symbol: mxc::Symbol, tag: &str) -> Result<mxc::NavigationViewItem> {
-    let item = mxc::NavigationViewItem::new()?;
-    item.SetContent(&text_content(label)?)?;
-    item.SetIcon(&mxc::SymbolIcon::CreateInstanceWithSymbol(symbol)?)?;
-    item.SetName(&h(tag))?;
-    Ok(item)
-}
+fn rail_button(
+    label: &str,
+    symbol: mxc::Symbol,
+    is_active: bool,
+    target: View,
+    store: &Arc<AppStore>,
+) -> Result<mux::UIElement> {
+    let container = mxc::Grid::new()?;
 
-fn wire_nav(handles: &UiHandles) -> Result<()> {
-    let store = Arc::clone(&handles.store);
-    let handler = TypedEventHandler::<
-        mxc::NavigationView,
-        mxc::NavigationViewSelectionChangedEventArgs,
-    >::new(move |_sender, args| {
-        let is_syncing = UI.with(|ui| ui.borrow().as_ref().map(|h| h.syncing_nav).unwrap_or(false));
-        if is_syncing {
-            return Ok(());
-        }
-        if let Some(args) = args {
-            if args.IsSettingsSelected()? {
-                store.dispatch(AppAction::SetView(View::Settings));
-                return Ok(());
-            }
-            if let Some(item) = args.SelectedItem()?.cast::<mxc::NavigationViewItem>().ok() {
-                let tag = item.Name()?.to_string();
-                match tag.as_str() {
-                    "board" => {
-                        let snapshot = store.snapshot();
-                        if snapshot.catalogs.is_empty() {
-                            store.dispatch(AppAction::LoadBoard);
-                        } else {
-                            store.dispatch(AppAction::SetView(View::Board));
-                        }
-                    }
-                    "discover" => {
-                        let snapshot = store.snapshot();
-                        if snapshot.discover_catalogs.is_empty() {
-                            store.dispatch(AppAction::LoadDiscover {
-                                media_type: snapshot.discover_type,
-                                genre: snapshot.discover_genre,
-                            });
-                        } else {
-                            store.dispatch(AppAction::SetView(View::Discover));
-                        }
-                    }
-                    "library" => store.dispatch(AppAction::LoadLibrary),
-                    "search" => store.dispatch(AppAction::SetView(View::Search)),
-                    _ => store.dispatch(AppAction::SetView(View::Board)),
+    let btn = mxc::Button::new()?;
+    btn.SetHorizontalAlignment(mux::HorizontalAlignment::Stretch)?;
+    btn.SetHeight(60.0)?;
+    btn.SetPadding(mux::Thickness {
+        Left: 4.0,
+        Top: 8.0,
+        Right: 4.0,
+        Bottom: 8.0,
+    })?;
+    btn.SetCornerRadius(corner_radius(10.0))?;
+    btn.SetBackground(&solid_brush(if is_active {
+        STREMIO_PURPLE_SOFT
+    } else {
+        SURFACE_TRANSPARENT
+    })?)?;
+    btn.SetBorderBrush(&solid_brush(if is_active {
+        BORDER_ACCENT
+    } else {
+        SURFACE_TRANSPARENT
+    })?)?;
+    btn.SetBorderThickness(mux::Thickness {
+        Left: 1.0,
+        Top: 1.0,
+        Right: 1.0,
+        Bottom: 1.0,
+    })?;
+
+    let stack = mxc::StackPanel::new()?;
+    stack.SetSpacing(4.0)?;
+    stack.SetHorizontalAlignment(mux::HorizontalAlignment::Center)?;
+
+    let icon = mxc::SymbolIcon::CreateInstanceWithSymbol(symbol)?;
+    stack.Children()?.Append(&icon)?;
+
+    let text = styled_text(
+        label,
+        11.0,
+        if is_active { TEXT_PRIMARY } else { TEXT_SECONDARY },
+        if is_active { Some(FONT_SEMIBOLD) } else { None },
+    )?;
+    text.SetHorizontalAlignment(mux::HorizontalAlignment::Center)?;
+    stack.Children()?.Append(&text)?;
+
+    btn.SetContent(&stack)?;
+
+    let store_clone = Arc::clone(store);
+    let handler = mux::RoutedEventHandler::new(move |_s, _a| {
+        match target {
+            View::Board => {
+                if store_clone.snapshot().catalogs.is_empty() {
+                    store_clone.dispatch(AppAction::LoadBoard);
+                } else {
+                    store_clone.dispatch(AppAction::SetView(View::Board));
                 }
             }
+            View::Discover => {
+                let snap = store_clone.snapshot();
+                if snap.discover_catalogs.is_empty() {
+                    store_clone.dispatch(AppAction::LoadDiscover {
+                        media_type: snap.discover_type,
+                        catalog_id: snap.discover_catalog_id,
+                        genre: snap.discover_genre,
+                    });
+                } else {
+                    store_clone.dispatch(AppAction::SetView(View::Discover));
+                }
+            }
+            View::Library => store_clone.dispatch(AppAction::LoadLibrary),
+            other => store_clone.dispatch(AppAction::SetView(other)),
         }
         Ok(())
     });
-    handles.nav.SelectionChanged(&handler)?;
+    btn.Click(&handler)?;
+    container.Children()?.Append(&btn)?;
 
-    let store_back = Arc::clone(&handles.store);
-    let back_handler = TypedEventHandler::<
-        mxc::NavigationView,
-        mxc::NavigationViewBackRequestedEventArgs,
-    >::new(move |_sender, _args| {
-        store_back.dispatch(AppAction::GoBack);
-        Ok(())
-    });
-    handles.nav.BackRequested(&back_handler)?;
-    Ok(())
+    if is_active {
+        let accent = mxc::Border::new()?;
+        accent.SetWidth(3.0)?;
+        accent.SetHeight(28.0)?;
+        accent.SetCornerRadius(corner_radius(2.0))?;
+        accent.SetBackground(&solid_brush(STREMIO_PURPLE)?)?;
+        accent.SetHorizontalAlignment(mux::HorizontalAlignment::Left)?;
+        accent.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+        container.Children()?.Append(&accent)?;
+    }
+
+    Ok(container.cast()?)
 }
 
 fn wire_search(handles: &UiHandles) -> Result<()> {
@@ -493,25 +718,6 @@ fn wire_search(handles: &UiHandles) -> Result<()> {
     Ok(())
 }
 
-fn sync_nav_selection(handles: &mut UiHandles, view: View) {
-    let target_index = match view {
-        View::Board => Some(0u32),
-        View::Discover => Some(1u32),
-        View::Library => Some(2u32),
-        View::Search => Some(3u32),
-        View::Detail | View::Settings => None,
-    };
-    handles.syncing_nav = true;
-    if let Some(idx) = target_index {
-        if let Ok(menu) = handles.nav.MenuItems() {
-            if let Ok(item) = menu.GetAt(idx) {
-                let _ = handles.nav.SetSelectedItem(&item);
-            }
-        }
-    }
-    handles.syncing_nav = false;
-}
-
 fn render_state(state: AppState) -> Result<()> {
     UI.with(|ui| {
         let mut guard = ui.borrow_mut();
@@ -519,14 +725,14 @@ fn render_state(state: AppState) -> Result<()> {
             return Ok(());
         };
 
-        // Always update lightweight chrome in place without rebuilding the page visual tree.
+        // Lightweight chrome updates (no page tree rebuild).
         handles.status_text.SetText(&h(&state.status))?;
         let _ = handles.loading_bar.SetVisibility(if state.loading {
             mux::Visibility::Visible
         } else {
             mux::Visibility::Collapsed
         });
-        let _ = handles.nav.SetIsBackEnabled(state.can_go_back());
+        let _ = handles.back_btn.SetIsEnabled(state.can_go_back());
 
         if let Some(err) = &state.error {
             let _ = handles.error_bar.SetMessage(&h(err));
@@ -535,16 +741,27 @@ fn render_state(state: AppState) -> Result<()> {
             let _ = handles.error_bar.SetIsOpen(false);
         }
 
-        // Skip expensive visual tree rebuild when only status/loading/error changed.
         if handles.last_rendered_rev == state.content_rev {
             return Ok(());
         }
         handles.last_rendered_rev = state.content_rev;
 
-        if state.active_view != View::Detail {
+        if state.active_view != View::Player {
             player::shutdown();
         }
-        sync_nav_selection(handles, state.active_view);
+
+        // Hide left icon rail during immersive cinema playback, matching default Stremio.
+        let _ = handles.rail_host.SetVisibility(if state.active_view == View::Player {
+            mux::Visibility::Collapsed
+        } else {
+            mux::Visibility::Visible
+        });
+        rebuild_rail(
+            &handles.rail_stack,
+            &handles.rail_settings_host,
+            state.active_view,
+            &handles.store,
+        )?;
 
         let children = handles.content.Children()?;
         children.Clear()?;
@@ -560,33 +777,20 @@ fn render_state(state: AppState) -> Result<()> {
             .map(|b| b.style())
             .unwrap_or(MicaStyle::BaseAlt);
 
-        match state.active_view {
-            View::Board => {
-                let page = build_board_page(&state, &handles.store)?;
-                children.Append(&page)?;
-            }
-            View::Discover => {
-                let page = build_discover_page(&state, &handles.store)?;
-                children.Append(&page)?;
-            }
-            View::Search => {
-                let page = build_search_page(&state, &handles.store)?;
-                children.Append(&page)?;
-            }
-            View::Detail => {
-                let page = build_detail_page(&state, &handles.store)?;
-                children.Append(&page)?;
-            }
-            View::Library => {
-                let page = build_library_page(&state, &handles.store)?;
-                children.Append(&page)?;
-            }
+        let page = match state.active_view {
+            View::Board => build_board_page(&state, &handles.store)?,
+            View::Discover => build_discover_page(&state, &handles.store)?,
+            View::Library => build_library_page(&state, &handles.store)?,
+            View::Calendar => build_calendar_page(&state, &handles.store)?,
+            View::Addons => build_addons_page(&state, &handles.store)?,
+            View::Search => build_search_page(&state, &handles.store)?,
+            View::Detail => build_detail_page(&state, &handles.store)?,
+            View::Player => build_player_page(&state, &handles.store)?,
             View::Settings => {
-                let page =
-                    build_settings_page(&state, &handles.store, backdrop_label, backdrop_style)?;
-                children.Append(&page)?;
+                build_settings_page(&state, &handles.store, backdrop_label, backdrop_style)?
             }
-        }
+        };
+        children.Append(&page)?;
 
         Ok(())
     })
@@ -618,30 +822,20 @@ fn build_board_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIEl
     scroll.SetHorizontalScrollBarVisibility(mxc::ScrollBarVisibility::Disabled)?;
 
     let stack = mxc::StackPanel::new()?;
-    stack.SetSpacing(20.0)?;
+    stack.SetSpacing(24.0)?;
+    stack.SetMargin(mux::Thickness {
+        Left: 28.0,
+        Top: 22.0,
+        Right: 28.0,
+        Bottom: 28.0,
+    })?;
 
-    let header_row = mxc::StackPanel::new()?;
-    header_row.SetOrientation(mxc::Orientation::Horizontal)?;
-    header_row.SetSpacing(14.0)?;
-    header_row.Children()?.Append(&page_title("Board")?)?;
-
-    let refresh_btn = mxc::Button::new()?;
-    refresh_btn.SetContent(&text_content("Refresh")?)?;
-    refresh_btn.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
-    let store_refresh = Arc::clone(store);
-    let refresh_handler = mux::RoutedEventHandler::new(move |_s, _a| {
-        store_refresh.dispatch(AppAction::RefreshBoard);
-        Ok(())
-    });
-    refresh_btn.Click(&refresh_handler)?;
-    header_row.Children()?.Append(&refresh_btn)?;
-
-    stack.Children()?.Append(&header_row)?;
-
+    // Top Continue Watching landscape row (signature default Stremio Board section)
     let active_library = state.active_library_items();
     if !active_library.is_empty() {
-        let lib_section = build_library_strip(&active_library, store)?;
-        stack.Children()?.Append(&lib_section)?;
+        stack
+            .Children()?
+            .Append(&build_continue_watching_row(&active_library, store)?)?;
     }
 
     if state.loading && state.catalogs.is_empty() {
@@ -653,33 +847,304 @@ fn build_board_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIEl
     }
 
     for catalog in &state.catalogs {
-        let section = build_catalog_section(catalog, store)?;
+        let section = build_board_catalog_row(catalog, store)?;
         stack.Children()?.Append(&section)?;
     }
 
     if !state.loading && state.catalogs.is_empty() {
-        stack.Children()?.Append(&muted_text(
-            "No catalogs loaded yet. Check your internet connection or installed addons in Settings.",
+        let empty_row = mxc::StackPanel::new()?;
+        empty_row.SetSpacing(12.0)?;
+        empty_row.Children()?.Append(&muted_text(
+            "No catalogs loaded yet. Check your internet connection or manage addons in the Addons tab.",
         )?)?;
+        let retry = accent_button("Reload Board")?;
+        let store_retry = Arc::clone(store);
+        let handler = mux::RoutedEventHandler::new(move |_s, _a| {
+            store_retry.dispatch(AppAction::RefreshBoard);
+            Ok(())
+        });
+        retry.Click(&handler)?;
+        empty_row.Children()?.Append(&retry)?;
+        stack.Children()?.Append(&empty_row)?;
     }
 
     scroll.SetContent(&stack)?;
     Ok(scroll.cast()?)
 }
 
-fn build_discover_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIElement> {
+fn build_continue_watching_row(
+    items: &[&LibraryItem],
+    store: &Arc<AppStore>,
+) -> Result<mux::UIElement> {
+    let panel = mxc::StackPanel::new()?;
+    panel.SetSpacing(12.0)?;
+
+    let header = row_header("Continue Watching", "See All >", {
+        let store_lib = Arc::clone(store);
+        move || store_lib.dispatch(AppAction::LoadLibrary)
+    })?;
+    panel.Children()?.Append(&header)?;
+
     let scroll = mxc::ScrollViewer::new()?;
-    scroll.SetVerticalScrollBarVisibility(mxc::ScrollBarVisibility::Auto)?;
-    scroll.SetHorizontalScrollBarVisibility(mxc::ScrollBarVisibility::Disabled)?;
+    scroll.SetHorizontalScrollBarVisibility(mxc::ScrollBarVisibility::Auto)?;
+    scroll.SetVerticalScrollBarVisibility(mxc::ScrollBarVisibility::Disabled)?;
 
-    let stack = mxc::StackPanel::new()?;
-    stack.SetSpacing(16.0)?;
-    stack.Children()?.Append(&page_title("Discover")?)?;
+    let row = mxc::StackPanel::new()?;
+    row.SetOrientation(mxc::Orientation::Horizontal)?;
+    row.SetSpacing(14.0)?;
 
-    let type_bar = mxc::StackPanel::new()?;
-    type_bar.SetOrientation(mxc::Orientation::Horizontal)?;
-    type_bar.SetSpacing(8.0)?;
+    for item in items.iter().take(12) {
+        let card = build_continue_card(item, store)?;
+        row.Children()?.Append(&card)?;
+    }
 
+    scroll.SetContent(&row)?;
+    panel.Children()?.Append(&scroll)?;
+    Ok(panel.cast()?)
+}
+
+fn build_continue_card(item: &LibraryItem, store: &Arc<AppStore>) -> Result<mux::UIElement> {
+    let btn = mxc::Button::new()?;
+    btn.SetPadding(mux::Thickness {
+        Left: 0.0,
+        Top: 0.0,
+        Right: 0.0,
+        Bottom: 0.0,
+    })?;
+    btn.SetBackground(&solid_brush(SURFACE_CARD)?)?;
+    btn.SetBorderBrush(&solid_brush(BORDER_SUBTLE)?)?;
+    btn.SetCornerRadius(corner_radius(10.0))?;
+
+    let card = mxc::StackPanel::new()?;
+    card.SetWidth(236.0)?;
+
+    let media_box = mxc::Grid::new()?;
+    media_box.SetWidth(236.0)?;
+    media_box.SetHeight(132.0)?;
+    media_box.SetBackground(&solid_brush(SURFACE_POSTER_FALLBACK)?)?;
+
+    if let Some(poster) = &item.poster {
+        if let Some(bitmap) = cached_bitmap(poster, 280) {
+            let img = mxc::Image::new()?;
+            img.SetStretch(mxm::Stretch::UniformToFill)?;
+            img.SetSource(&bitmap)?;
+            media_box.Children()?.Append(&img)?;
+        }
+    }
+
+    // Play pill badge centered in Continue Watching card
+    let play_badge = mxc::Border::new()?;
+    play_badge.SetWidth(40.0)?;
+    play_badge.SetHeight(40.0)?;
+    play_badge.SetCornerRadius(corner_radius(20.0))?;
+    play_badge.SetBackground(&solid_brush(0xCC_12_10_1E)?)?;
+    play_badge.SetBorderBrush(&solid_brush(BORDER_ACCENT)?)?;
+    play_badge.SetBorderThickness(mux::Thickness {
+        Left: 1.0,
+        Top: 1.0,
+        Right: 1.0,
+        Bottom: 1.0,
+    })?;
+    play_badge.SetHorizontalAlignment(mux::HorizontalAlignment::Center)?;
+    play_badge.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+    play_badge.SetChild(&mxc::SymbolIcon::CreateInstanceWithSymbol(
+        mxc::Symbol::Play,
+    )?)?;
+    media_box.Children()?.Append(&play_badge)?;
+
+    // Watch progress bar along bottom edge
+    let pct = item.progress_fraction().unwrap_or(0.0);
+    if pct > 0.0 {
+        let track = mxc::Grid::new()?;
+        track.SetHeight(4.0)?;
+        track.SetVerticalAlignment(mux::VerticalAlignment::Bottom)?;
+        track.SetBackground(&solid_brush(0x66_FF_FF_FF)?)?;
+
+        let fill = mxc::Border::new()?;
+        fill.SetHeight(4.0)?;
+        fill.SetWidth((236.0 * pct as f64).clamp(12.0, 236.0))?;
+        fill.SetHorizontalAlignment(mux::HorizontalAlignment::Left)?;
+        fill.SetBackground(&solid_brush(STREMIO_PURPLE)?)?;
+        track.Children()?.Append(&fill)?;
+        media_box.Children()?.Append(&track)?;
+    }
+
+    card.Children()?.Append(&media_box)?;
+
+    let footer = mxc::StackPanel::new()?;
+    footer.SetPadding(mux::Thickness {
+        Left: 10.0,
+        Top: 8.0,
+        Right: 10.0,
+        Bottom: 8.0,
+    })?;
+    footer.SetSpacing(2.0)?;
+    let title_text = if item.name.is_empty() {
+        item.id.as_str()
+    } else {
+        item.name.as_str()
+    };
+    let name = styled_text(title_text, 13.0, TEXT_PRIMARY, Some(FONT_SEMIBOLD))?;
+    name.SetMaxLines(1)?;
+    footer.Children()?.Append(&name)?;
+
+    let sub = if pct > 0.0 {
+        format!("{}  •  {}% watched", item.r#type, (pct * 100.0).round() as u32)
+    } else {
+        format!("In Library  •  {}", item.r#type)
+    };
+    footer
+        .Children()?
+        .Append(&styled_text(&sub, 11.0, TEXT_MUTED, None)?)?;
+    card.Children()?.Append(&footer)?;
+
+    btn.SetContent(&card)?;
+    let store_clone = Arc::clone(store);
+    let item_type = item.r#type.clone();
+    let item_id = item.id.clone();
+    let handler = mux::RoutedEventHandler::new(move |_s, _a| {
+        store_clone.dispatch(AppAction::OpenDetail {
+            r#type: item_type.clone(),
+            id: item_id.clone(),
+        });
+        Ok(())
+    });
+    btn.Click(&handler)?;
+    Ok(btn.cast()?)
+}
+
+fn build_board_catalog_row(
+    catalog: &stremio_core_rs::Catalog,
+    store: &Arc<AppStore>,
+) -> Result<mux::UIElement> {
+    let panel = mxc::StackPanel::new()?;
+    panel.SetSpacing(12.0)?;
+
+    let display_type = capitalize(&catalog.r#type);
+    let row_title = format!("{} - {}", catalog.catalog_name, display_type);
+    let store_more = Arc::clone(store);
+    let cat_type = catalog.r#type.clone();
+    let cat_id = catalog.catalog_id.clone();
+    let header = row_header(&row_title, "See All >", move || {
+        store_more.dispatch(AppAction::LoadDiscover {
+            media_type: cat_type.clone(),
+            catalog_id: Some(cat_id.clone()),
+            genre: None,
+        });
+    })?;
+    panel.Children()?.Append(&header)?;
+
+    let scroll = mxc::ScrollViewer::new()?;
+    scroll.SetHorizontalScrollBarVisibility(mxc::ScrollBarVisibility::Auto)?;
+    scroll.SetVerticalScrollBarVisibility(mxc::ScrollBarVisibility::Disabled)?;
+
+    let row = mxc::StackPanel::new()?;
+    row.SetOrientation(mxc::Orientation::Horizontal)?;
+    row.SetSpacing(14.0)?;
+
+    for item in catalog.items.iter().take(20) {
+        let card = build_poster_card(item, &catalog.r#type, false, store, None)?;
+        row.Children()?.Append(&card)?;
+    }
+
+    scroll.SetContent(&row)?;
+    panel.Children()?.Append(&scroll)?;
+    Ok(panel.cast()?)
+}
+
+fn row_header<F: Fn() + 'static>(
+    title: &str,
+    action_label: &str,
+    on_action: F,
+) -> Result<mux::UIElement> {
+    let grid = mxc::Grid::new()?;
+    let cols = grid.ColumnDefinitions()?;
+    let c0 = mxc::ColumnDefinition::new()?;
+    c0.SetWidth(mux::GridLength {
+        Value: 1.0,
+        GridUnitType: mux::GridUnitType::Star,
+    })?;
+    let c1 = mxc::ColumnDefinition::new()?;
+    c1.SetWidth(mux::GridLength {
+        Value: 1.0,
+        GridUnitType: mux::GridUnitType::Auto,
+    })?;
+    cols.Append(&c0)?;
+    cols.Append(&c1)?;
+
+    let title_tb = section_title(title)?;
+    title_tb.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+    mxc::Grid::SetColumn(&title_tb, 0)?;
+    grid.Children()?.Append(&title_tb)?;
+
+    let btn = mxc::Button::new()?;
+    btn.SetContent(&text_content(action_label)?)?;
+    btn.SetBackground(&solid_brush(SURFACE_TRANSPARENT)?)?;
+    btn.SetBorderThickness(mux::Thickness {
+        Left: 0.0,
+        Top: 0.0,
+        Right: 0.0,
+        Bottom: 0.0,
+    })?;
+    btn.SetForeground(&solid_brush(TEXT_SECONDARY)?)?;
+    let handler = mux::RoutedEventHandler::new(move |_s, _a| {
+        on_action();
+        Ok(())
+    });
+    btn.Click(&handler)?;
+    mxc::Grid::SetColumn(&btn, 1)?;
+    grid.Children()?.Append(&btn)?;
+
+    Ok(grid.cast()?)
+}
+
+/// Default Stremio Discover: top 3-filter bar + 2-column split (Poster Grid on left, Live Meta Preview Sidebar on right).
+fn build_discover_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIElement> {
+    let outer = mxc::Grid::new()?;
+    let cols = outer.ColumnDefinitions()?;
+    let left_col = mxc::ColumnDefinition::new()?;
+    left_col.SetWidth(mux::GridLength {
+        Value: 1.0,
+        GridUnitType: mux::GridUnitType::Star,
+    })?;
+    let right_col = mxc::ColumnDefinition::new()?;
+    right_col.SetWidth(mux::GridLength {
+        Value: 330.0,
+        GridUnitType: mux::GridUnitType::Pixel,
+    })?;
+    cols.Append(&left_col)?;
+    cols.Append(&right_col)?;
+
+    // Left: Filter bar + scrollable poster grid
+    let left_grid = mxc::Grid::new()?;
+    mxc::Grid::SetColumn(&left_grid, 0)?;
+    let left_rows = left_grid.RowDefinitions()?;
+    let filter_row = mxc::RowDefinition::new()?;
+    filter_row.SetHeight(mux::GridLength {
+        Value: 1.0,
+        GridUnitType: mux::GridUnitType::Auto,
+    })?;
+    let catalog_row = mxc::RowDefinition::new()?;
+    catalog_row.SetHeight(mux::GridLength {
+        Value: 1.0,
+        GridUnitType: mux::GridUnitType::Star,
+    })?;
+    left_rows.Append(&filter_row)?;
+    left_rows.Append(&catalog_row)?;
+
+    let filters = mxc::StackPanel::new()?;
+    filters.SetSpacing(10.0)?;
+    filters.SetMargin(mux::Thickness {
+        Left: 24.0,
+        Top: 18.0,
+        Right: 20.0,
+        Bottom: 12.0,
+    })?;
+
+    // Row 1: Type + Catalog filter pills
+    let primary_filters = mxc::StackPanel::new()?;
+    primary_filters.SetOrientation(mxc::Orientation::Horizontal)?;
+    primary_filters.SetSpacing(8.0)?;
     for (media_type, label) in [
         ("movie", "Movies"),
         ("series", "Series"),
@@ -691,31 +1156,75 @@ fn build_discover_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::U
         let handler = mux::RoutedEventHandler::new(move |_s, _a| {
             store_clone.dispatch(AppAction::LoadDiscover {
                 media_type: target_type.clone(),
+                catalog_id: None,
                 genre: None,
             });
             Ok(())
         });
         btn.Click(&handler)?;
-        type_bar.Children()?.Append(&btn)?;
+        primary_filters.Children()?.Append(&btn)?;
     }
-    stack.Children()?.Append(&type_bar)?;
 
+    let available_cats = state.available_discover_catalogs();
+    if !available_cats.is_empty() {
+        let sep = styled_text("  |  ", 13.0, TEXT_MUTED, None)?;
+        sep.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+        primary_filters.Children()?.Append(&sep)?;
+
+        let all_cats = filter_chip("All Catalogs", state.discover_catalog_id.is_none())?;
+        let store_all_cats = Arc::clone(store);
+        let cur_type = state.discover_type.clone();
+        let cur_genre = state.discover_genre.clone();
+        let handler = mux::RoutedEventHandler::new(move |_s, _a| {
+            store_all_cats.dispatch(AppAction::LoadDiscover {
+                media_type: cur_type.clone(),
+                catalog_id: None,
+                genre: cur_genre.clone(),
+            });
+            Ok(())
+        });
+        all_cats.Click(&handler)?;
+        primary_filters.Children()?.Append(&all_cats)?;
+
+        for (cat_id, cat_name) in available_cats.iter().take(4) {
+            let active = state.discover_catalog_id.as_deref() == Some(cat_id.as_str());
+            let btn = filter_chip(cat_name, active)?;
+            let store_c = Arc::clone(store);
+            let cur_type = state.discover_type.clone();
+            let chosen_cat = cat_id.clone();
+            let cur_genre = state.discover_genre.clone();
+            let handler = mux::RoutedEventHandler::new(move |_s, _a| {
+                store_c.dispatch(AppAction::LoadDiscover {
+                    media_type: cur_type.clone(),
+                    catalog_id: Some(chosen_cat.clone()),
+                    genre: cur_genre.clone(),
+                });
+                Ok(())
+            });
+            btn.Click(&handler)?;
+            primary_filters.Children()?.Append(&btn)?;
+        }
+    }
+    filters.Children()?.Append(&primary_filters)?;
+
+    // Row 2: Genre chips
     let genres = state.available_discover_genres();
     if !genres.is_empty() {
         let genre_scroll = mxc::ScrollViewer::new()?;
         genre_scroll.SetHorizontalScrollBarVisibility(mxc::ScrollBarVisibility::Auto)?;
         genre_scroll.SetVerticalScrollBarVisibility(mxc::ScrollBarVisibility::Disabled)?;
-
         let genre_row = mxc::StackPanel::new()?;
         genre_row.SetOrientation(mxc::Orientation::Horizontal)?;
         genre_row.SetSpacing(6.0)?;
 
-        let all_btn = filter_chip("All", state.discover_genre.is_none())?;
+        let all_btn = filter_chip("All Genres", state.discover_genre.is_none())?;
         let store_all = Arc::clone(store);
-        let current_type = state.discover_type.clone();
+        let cur_type = state.discover_type.clone();
+        let cur_cat = state.discover_catalog_id.clone();
         let all_handler = mux::RoutedEventHandler::new(move |_s, _a| {
             store_all.dispatch(AppAction::LoadDiscover {
-                media_type: current_type.clone(),
+                media_type: cur_type.clone(),
+                catalog_id: cur_cat.clone(),
                 genre: None,
             });
             Ok(())
@@ -724,14 +1233,16 @@ fn build_discover_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::U
         genre_row.Children()?.Append(&all_btn)?;
 
         for genre in genres.iter().take(16) {
-            let is_selected = state.discover_genre.as_deref() == Some(genre.as_str());
-            let chip = filter_chip(genre, is_selected)?;
+            let selected = state.discover_genre.as_deref() == Some(genre.as_str());
+            let chip = filter_chip(genre, selected)?;
             let store_g = Arc::clone(store);
-            let current_type = state.discover_type.clone();
+            let cur_type = state.discover_type.clone();
+            let cur_cat = state.discover_catalog_id.clone();
             let chosen_genre = genre.clone();
             let handler = mux::RoutedEventHandler::new(move |_s, _a| {
                 store_g.dispatch(AppAction::LoadDiscover {
-                    media_type: current_type.clone(),
+                    media_type: cur_type.clone(),
+                    catalog_id: cur_cat.clone(),
                     genre: Some(chosen_genre.clone()),
                 });
                 Ok(())
@@ -739,73 +1250,164 @@ fn build_discover_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::U
             chip.Click(&handler)?;
             genre_row.Children()?.Append(&chip)?;
         }
-
         genre_scroll.SetContent(&genre_row)?;
-        stack.Children()?.Append(&genre_scroll)?;
+        filters.Children()?.Append(&genre_scroll)?;
     }
 
-    if state.loading && state.discover_catalogs.is_empty() {
+    mxc::Grid::SetRow(&filters, 0)?;
+    left_grid.Children()?.Append(&filters)?;
+
+    // Poster grid
+    let grid_scroll = mxc::ScrollViewer::new()?;
+    grid_scroll.SetVerticalScrollBarVisibility(mxc::ScrollBarVisibility::Auto)?;
+    grid_scroll.SetHorizontalScrollBarVisibility(mxc::ScrollBarVisibility::Disabled)?;
+    mxc::Grid::SetRow(&grid_scroll, 1)?;
+
+    let grid_stack = mxc::StackPanel::new()?;
+    grid_stack.SetSpacing(14.0)?;
+    grid_stack.SetMargin(mux::Thickness {
+        Left: 24.0,
+        Top: 4.0,
+        Right: 20.0,
+        Bottom: 24.0,
+    })?;
+
+    let mut all_items: Vec<(&CatalogItem, &str)> = Vec::new();
+    for cat in &state.discover_catalogs {
+        for item in &cat.items {
+            all_items.push((item, cat.r#type.as_str()));
+        }
+    }
+
+    if state.loading && all_items.is_empty() {
         let ring = mxc::ProgressRing::new()?;
         ring.SetIsActive(true)?;
         ring.SetWidth(42.0)?;
         ring.SetHeight(42.0)?;
-        stack.Children()?.Append(&ring)?;
-    }
-
-    for catalog in &state.discover_catalogs {
-        let section = build_catalog_section(catalog, store)?;
-        stack.Children()?.Append(&section)?;
-    }
-
-    if !state.loading && state.discover_catalogs.is_empty() {
-        stack
+        grid_stack.Children()?.Append(&ring)?;
+    } else if all_items.is_empty() {
+        grid_stack
             .Children()?
             .Append(&muted_text("No titles match the current Discover filter.")?)?;
-    }
-
-    scroll.SetContent(&stack)?;
-    Ok(scroll.cast()?)
-}
-
-fn build_search_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIElement> {
-    let scroll = mxc::ScrollViewer::new()?;
-    scroll.SetVerticalScrollBarVisibility(mxc::ScrollBarVisibility::Auto)?;
-    scroll.SetHorizontalScrollBarVisibility(mxc::ScrollBarVisibility::Disabled)?;
-
-    let stack = mxc::StackPanel::new()?;
-    stack.SetSpacing(18.0)?;
-
-    let title = if state.search_query.is_empty() {
-        "Search".to_string()
     } else {
-        format!("Results for \"{}\"", state.search_query)
-    };
-    stack.Children()?.Append(&page_title(&title)?)?;
-
-    if state.loading && state.search_catalogs.is_empty() {
-        let ring = mxc::ProgressRing::new()?;
-        ring.SetIsActive(true)?;
-        ring.SetWidth(42.0)?;
-        ring.SetHeight(42.0)?;
-        stack.Children()?.Append(&ring)?;
+        let preview_id = state.discover_preview.as_ref().map(|p| p.id.as_str());
+        for chunk in all_items.chunks(4) {
+            let row = mxc::StackPanel::new()?;
+            row.SetOrientation(mxc::Orientation::Horizontal)?;
+            row.SetSpacing(14.0)?;
+            for (item, fallback_type) in chunk {
+                let is_selected = preview_id == Some(item.id.as_str());
+                let card = build_poster_card(
+                    item,
+                    fallback_type,
+                    is_selected,
+                    store,
+                    Some(PosterClickMode::Preview),
+                )?;
+                row.Children()?.Append(&card)?;
+            }
+            grid_stack.Children()?.Append(&row)?;
+        }
     }
 
-    for catalog in &state.search_catalogs {
-        let section = build_catalog_section(catalog, store)?;
-        stack.Children()?.Append(&section)?;
+    grid_scroll.SetContent(&grid_stack)?;
+    left_grid.Children()?.Append(&grid_scroll)?;
+    outer.Children()?.Append(&left_grid)?;
+
+    // Right: Default Stremio Live Meta Preview Sidebar
+    let preview_border = mxc::Border::new()?;
+    preview_border.SetBackground(&solid_brush(SURFACE_RAIL)?)?;
+    preview_border.SetBorderBrush(&solid_brush(BORDER_SUBTLE)?)?;
+    preview_border.SetBorderThickness(mux::Thickness {
+        Left: 1.0,
+        Top: 0.0,
+        Right: 0.0,
+        Bottom: 0.0,
+    })?;
+    preview_border.SetPadding(mux::Thickness {
+        Left: 20.0,
+        Top: 20.0,
+        Right: 20.0,
+        Bottom: 20.0,
+    })?;
+    mxc::Grid::SetColumn(&preview_border, 1)?;
+
+    let preview_scroll = mxc::ScrollViewer::new()?;
+    preview_scroll.SetVerticalScrollBarVisibility(mxc::ScrollBarVisibility::Auto)?;
+
+    let preview_stack = mxc::StackPanel::new()?;
+    preview_stack.SetSpacing(12.0)?;
+
+    if let Some(preview) = &state.discover_preview {
+        let poster_frame = mxc::Border::new()?;
+        poster_frame.SetHeight(240.0)?;
+        poster_frame.SetCornerRadius(corner_radius(10.0))?;
+        poster_frame.SetBackground(&solid_brush(SURFACE_POSTER_FALLBACK)?)?;
+        if let Some(img_url) = preview.background.as_ref().or(preview.poster.as_ref()) {
+            if let Some(bitmap) = cached_bitmap(img_url, 320) {
+                let img = mxc::Image::new()?;
+                img.SetStretch(mxm::Stretch::UniformToFill)?;
+                img.SetSource(&bitmap)?;
+                poster_frame.SetChild(&img)?;
+            }
+        }
+        preview_stack.Children()?.Append(&poster_frame)?;
+
+        let title = styled_text(&preview.name, 22.0, TEXT_PRIMARY, Some(FONT_BOLD))?;
+        title.SetTextWrapping(mux::TextWrapping::WrapWholeWords)?;
+        preview_stack.Children()?.Append(&title)?;
+
+        let mut facts = Vec::new();
+        if let Some(y) = &preview.release_info {
+            facts.push(y.clone());
+        }
+        if let Some(r) = &preview.imdb_rating {
+            facts.push(format!("★ {r}"));
+        }
+        if !preview.genres.is_empty() {
+            facts.push(preview.genres.join(", "));
+        }
+        if !facts.is_empty() {
+            let f = styled_text(&facts.join("  •  "), 12.0, TEXT_SECONDARY, None)?;
+            f.SetTextWrapping(mux::TextWrapping::WrapWholeWords)?;
+            preview_stack.Children()?.Append(&f)?;
+        }
+
+        if let Some(desc) = &preview.description {
+            let d = styled_text(desc, 13.0, TEXT_SECONDARY, None)?;
+            d.SetTextWrapping(mux::TextWrapping::WrapWholeWords)?;
+            d.SetMaxLines(8)?;
+            preview_stack.Children()?.Append(&d)?;
+        }
+
+        let show_btn = accent_button("Show Details & Streams")?;
+        show_btn.SetHorizontalAlignment(mux::HorizontalAlignment::Stretch)?;
+        let store_open = Arc::clone(store);
+        let item_type = preview
+            .r#type
+            .clone()
+            .unwrap_or_else(|| state.discover_type.clone());
+        let item_id = preview.id.clone();
+        let open_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+            store_open.dispatch(AppAction::OpenDetail {
+                r#type: item_type.clone(),
+                id: item_id.clone(),
+            });
+            Ok(())
+        });
+        show_btn.Click(&open_handler)?;
+        preview_stack.Children()?.Append(&show_btn)?;
+    } else {
+        preview_stack.Children()?.Append(&muted_text(
+            "Select any poster on the left to preview details and jump straight to streams.",
+        )?)?;
     }
 
-    if !state.loading && state.search_catalogs.is_empty() {
-        let msg = if state.search_query.is_empty() {
-            "Use the search box in the navigation pane to search across all installed StremioRS addons."
-        } else {
-            "No results found. Try a different title or install additional catalog addons."
-        };
-        stack.Children()?.Append(&muted_text(msg)?)?;
-    }
+    preview_scroll.SetContent(&preview_stack)?;
+    preview_border.SetChild(&preview_scroll)?;
+    outer.Children()?.Append(&preview_border)?;
 
-    scroll.SetContent(&stack)?;
-    Ok(scroll.cast()?)
+    Ok(outer.cast()?)
 }
 
 fn build_library_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIElement> {
@@ -814,20 +1416,44 @@ fn build_library_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UI
     scroll.SetHorizontalScrollBarVisibility(mxc::ScrollBarVisibility::Disabled)?;
 
     let stack = mxc::StackPanel::new()?;
-    stack.SetSpacing(16.0)?;
+    stack.SetSpacing(18.0)?;
+    stack.SetMargin(mux::Thickness {
+        Left: 28.0,
+        Top: 22.0,
+        Right: 28.0,
+        Bottom: 28.0,
+    })?;
 
-    let header_row = mxc::StackPanel::new()?;
-    header_row.SetOrientation(mxc::Orientation::Horizontal)?;
-    header_row.SetSpacing(14.0)?;
-    header_row.Children()?.Append(&page_title("Library")?)?;
+    let top_row = mxc::StackPanel::new()?;
+    top_row.SetOrientation(mxc::Orientation::Horizontal)?;
+    top_row.SetSpacing(10.0)?;
+    top_row.Children()?.Append(&page_title("Library")?)?;
+
+    for (key, label) in [
+        ("all", "All"),
+        ("movie", "Movies"),
+        ("series", "Series"),
+        ("channel", "Channels"),
+    ] {
+        let chip = filter_chip(label, state.library_filter == key)?;
+        let store_f = Arc::clone(store);
+        let filter_val = key.to_string();
+        let handler = mux::RoutedEventHandler::new(move |_s, _a| {
+            store_f.dispatch(AppAction::SetLibraryFilter {
+                filter: filter_val.clone(),
+            });
+            Ok(())
+        });
+        chip.Click(&handler)?;
+        top_row.Children()?.Append(&chip)?;
+    }
 
     let sync_btn = mxc::Button::new()?;
-    let sync_label = if state.credentials.auth_key.is_some() {
-        "Sync with Stremio"
+    sync_btn.SetContent(&text_content(if state.credentials.auth_key.is_some() {
+        "Sync Stremio"
     } else {
-        "Refresh local library"
-    };
-    sync_btn.SetContent(&text_content(sync_label)?)?;
+        "Refresh"
+    })?)?;
     sync_btn.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
     let store_sync = Arc::clone(store);
     let sync_handler = mux::RoutedEventHandler::new(move |_s, _a| {
@@ -835,15 +1461,15 @@ fn build_library_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UI
         Ok(())
     });
     sync_btn.Click(&sync_handler)?;
-    header_row.Children()?.Append(&sync_btn)?;
-    stack.Children()?.Append(&header_row)?;
+    top_row.Children()?.Append(&sync_btn)?;
+    stack.Children()?.Append(&top_row)?;
 
-    let items = state.active_library_items();
+    let items = state.filtered_library_items();
     if items.is_empty() {
         let hint = if state.credentials.auth_key.is_some() {
-            "Your Stremio library is empty. Open any movie or series and click \"Add to Library\"."
+            "No items in this Library filter yet. Open any title and click \"Add to Library\"."
         } else {
-            "No titles saved yet. Bookmark movies or series locally, or sign in under Settings to sync your Stremio account library."
+            "Your local Library is empty. Bookmark titles or sign in under Settings to sync your Stremio account."
         };
         stack.Children()?.Append(&muted_text(hint)?)?;
     } else {
@@ -863,292 +1489,522 @@ fn build_library_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UI
     Ok(scroll.cast()?)
 }
 
-fn build_library_strip(items: &[&LibraryItem], store: &Arc<AppStore>) -> Result<mux::UIElement> {
-    let panel = mxc::StackPanel::new()?;
-    panel.SetSpacing(10.0)?;
-    panel.Children()?.Append(&section_title("Your Library")?)?;
-
-    let scroll = mxc::ScrollViewer::new()?;
-    scroll.SetHorizontalScrollBarVisibility(mxc::ScrollBarVisibility::Auto)?;
-    scroll.SetVerticalScrollBarVisibility(mxc::ScrollBarVisibility::Disabled)?;
-
-    let row = mxc::StackPanel::new()?;
-    row.SetOrientation(mxc::Orientation::Horizontal)?;
-    row.SetSpacing(12.0)?;
-
-    for item in items.iter().take(15) {
-        let card = build_library_card(item, store)?;
-        row.Children()?.Append(&card)?;
-    }
-
-    scroll.SetContent(&row)?;
-    panel.Children()?.Append(&scroll)?;
-    Ok(panel.cast()?)
-}
-
-fn build_library_card(item: &LibraryItem, store: &Arc<AppStore>) -> Result<mux::UIElement> {
-    let subtitle = match item.progress_fraction() {
-        Some(pct) => format!("{}  •  {}%", item.r#type, (pct * 100.0).round() as u32),
-        None => item.r#type.clone(),
-    };
-    let catalog_item = CatalogItem {
-        id: item.id.clone(),
-        r#type: Some(item.r#type.clone()),
-        name: if item.name.is_empty() {
-            item.id.clone()
-        } else {
-            item.name.clone()
-        },
-        poster: item.poster.clone(),
-        poster_shape: item.poster_shape.clone(),
-        background: None,
-        logo: None,
-        description: None,
-        release_info: Some(subtitle),
-        imdb_rating: None,
-        genres: Vec::new(),
-    };
-    build_poster_card(&catalog_item, &item.r#type, store)
-}
-
-fn build_catalog_section(
-    catalog: &stremio_core_rs::Catalog,
-    store: &Arc<AppStore>,
-) -> Result<mux::UIElement> {
-    let panel = mxc::StackPanel::new()?;
-    panel.SetSpacing(10.0)?;
-
-    let title = section_title(&format!(
-        "{} — {}",
-        catalog.addon_name, catalog.catalog_name
-    ))?;
-    panel.Children()?.Append(&title)?;
-
-    let scroll = mxc::ScrollViewer::new()?;
-    scroll.SetHorizontalScrollBarVisibility(mxc::ScrollBarVisibility::Auto)?;
-    scroll.SetVerticalScrollBarVisibility(mxc::ScrollBarVisibility::Disabled)?;
-
-    let row = mxc::StackPanel::new()?;
-    row.SetOrientation(mxc::Orientation::Horizontal)?;
-    row.SetSpacing(12.0)?;
-
-    for item in catalog.items.iter().take(20) {
-        let card = build_poster_card(item, &catalog.r#type, store)?;
-        row.Children()?.Append(&card)?;
-    }
-
-    scroll.SetContent(&row)?;
-    panel.Children()?.Append(&scroll)?;
-    Ok(panel.cast()?)
-}
-
-fn build_poster_card(
-    item: &CatalogItem,
-    fallback_type: &str,
-    store: &Arc<AppStore>,
-) -> Result<mux::UIElement> {
-    let btn = mxc::Button::new()?;
-    btn.SetPadding(mux::Thickness {
-        Left: 6.0,
-        Top: 6.0,
-        Right: 6.0,
-        Bottom: 8.0,
-    })?;
-    btn.SetBackground(&solid_brush(SURFACE_CARD)?)?;
-    btn.SetBorderBrush(&solid_brush(BORDER_SUBTLE)?)?;
-    btn.SetBorderThickness(mux::Thickness {
-        Left: 1.0,
-        Top: 1.0,
-        Right: 1.0,
-        Bottom: 1.0,
-    })?;
-    btn.SetCornerRadius(corner_radius(10.0))?;
-
-    let card = mxc::StackPanel::new()?;
-    card.SetWidth(150.0)?;
-    card.SetSpacing(6.0)?;
-
-    let image_border = mxc::Border::new()?;
-    image_border.SetWidth(150.0)?;
-    image_border.SetHeight(220.0)?;
-    image_border.SetCornerRadius(corner_radius(7.0))?;
-    image_border.SetBackground(&solid_brush(SURFACE_POSTER_FALLBACK)?)?;
-
-    let img = mxc::Image::new()?;
-    img.SetStretch(mxm::Stretch::UniformToFill)?;
-    if let Some(poster) = &item.poster {
-        if let Some(bitmap) = cached_bitmap(poster, 200) {
-            img.SetSource(&bitmap)?;
-        }
-    }
-    image_border.SetChild(&img)?;
-    card.Children()?.Append(&image_border)?;
-
-    let name = styled_text(&item.name, 13.0, TEXT_PRIMARY, Some(FONT_SEMIBOLD))?;
-    name.SetTextWrapping(mux::TextWrapping::WrapWholeWords)?;
-    name.SetMaxLines(2)?;
-    card.Children()?.Append(&name)?;
-
-    let meta_text = match (&item.release_info, &item.imdb_rating) {
-        (Some(y), Some(r)) => format!("{y}  •  ★ {r}"),
-        (Some(y), None) => y.clone(),
-        (None, Some(r)) => format!("★ {r}"),
-        _ => String::new(),
-    };
-    let meta_line = styled_text(&meta_text, 11.0, TEXT_MUTED, None)?;
-    card.Children()?.Append(&meta_line)?;
-
-    btn.SetContent(&card)?;
-
-    let store = Arc::clone(store);
-    let id = item.id.clone();
-    let item_type = item
-        .r#type
-        .clone()
-        .unwrap_or_else(|| fallback_type.to_string());
-    let handler = mux::RoutedEventHandler::new(move |_sender, _args| {
-        store.dispatch(AppAction::OpenDetail {
-            r#type: item_type.clone(),
-            id: id.clone(),
-        });
-        Ok(())
-    });
-    btn.Click(&handler)?;
-
-    Ok(btn.cast()?)
-}
-
-fn build_detail_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIElement> {
+fn build_calendar_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIElement> {
     let scroll = mxc::ScrollViewer::new()?;
     scroll.SetVerticalScrollBarVisibility(mxc::ScrollBarVisibility::Auto)?;
-    let root = mxc::StackPanel::new()?;
-    root.SetSpacing(18.0)?;
 
-    let Some(meta) = &state.selected_meta else {
-        root.Children()?.Append(&muted_text("No item selected.")?)?;
-        scroll.SetContent(&root)?;
-        return Ok(scroll.cast()?);
-    };
-
-    // Hero area
-    let hero = mxc::Grid::new()?;
-    hero.SetHeight(320.0)?;
-    hero.SetCornerRadius(corner_radius(12.0))?;
-    hero.SetBorderBrush(&solid_brush(BORDER_SUBTLE)?)?;
-    hero.SetBorderThickness(mux::Thickness {
-        Left: 1.0,
-        Top: 1.0,
-        Right: 1.0,
-        Bottom: 1.0,
+    let stack = mxc::StackPanel::new()?;
+    stack.SetSpacing(18.0)?;
+    stack.SetMargin(mux::Thickness {
+        Left: 28.0,
+        Top: 22.0,
+        Right: 28.0,
+        Bottom: 28.0,
     })?;
 
-    if let Some(bg) = meta.background.as_ref().or(meta.poster.as_ref()) {
-        let bg_img = mxc::Image::new()?;
-        bg_img.SetStretch(mxm::Stretch::UniformToFill)?;
-        if let Some(bitmap) = cached_bitmap(bg, 960) {
-            bg_img.SetSource(&bitmap)?;
-        }
-        hero.Children()?.Append(&bg_img)?;
+    stack.Children()?.Append(&page_title("Calendar")?)?;
+    stack.Children()?.Append(&muted_text(
+        "Track your saved series and jump directly into episodes.",
+    )?)?;
+
+    let series_items: Vec<&LibraryItem> = state
+        .active_library_items()
+        .into_iter()
+        .filter(|i| i.r#type.eq_ignore_ascii_case("series"))
+        .collect();
+
+    if series_items.is_empty() {
+        let card = surface_card()?;
+        let inner = mxc::StackPanel::new()?;
+        inner.SetSpacing(10.0)?;
+        inner.Children()?.Append(&section_title("No series tracked yet")?)?;
+        inner.Children()?.Append(&muted_text(
+            "Add TV series to your Library (or sign in to your Stremio account in Settings) to track upcoming and recent episodes here.",
+        )?)?;
+        let browse_btn = accent_button("Discover Series")?;
+        let store_disc = Arc::clone(store);
+        let handler = mux::RoutedEventHandler::new(move |_s, _a| {
+            store_disc.dispatch(AppAction::LoadDiscover {
+                media_type: "series".to_string(),
+                catalog_id: None,
+                genre: None,
+            });
+            Ok(())
+        });
+        browse_btn.Click(&handler)?;
+        inner.Children()?.Append(&browse_btn)?;
+        card.SetChild(&inner)?;
+        stack.Children()?.Append(&card)?;
     } else {
-        hero.SetBackground(&solid_brush(SURFACE_CARD)?)?;
+        stack
+            .Children()?
+            .Append(&section_title("Tracked Series in Library")?)?;
+        for item in series_items {
+            let card = surface_card()?;
+            let row = mxc::Grid::new()?;
+            let cols = row.ColumnDefinitions()?;
+            let c0 = mxc::ColumnDefinition::new()?;
+            c0.SetWidth(mux::GridLength {
+                Value: 1.0,
+                GridUnitType: mux::GridUnitType::Star,
+            })?;
+            let c1 = mxc::ColumnDefinition::new()?;
+            c1.SetWidth(mux::GridLength {
+                Value: 1.0,
+                GridUnitType: mux::GridUnitType::Auto,
+            })?;
+            cols.Append(&c0)?;
+            cols.Append(&c1)?;
+
+            let info = mxc::StackPanel::new()?;
+            info.SetSpacing(3.0)?;
+            info.Children()?.Append(&styled_text(
+                &item.name,
+                16.0,
+                TEXT_PRIMARY,
+                Some(FONT_SEMIBOLD),
+            )?)?;
+            let status = item
+                .state
+                .last_watched
+                .as_deref()
+                .map(|d| format!("Last watched: {d}"))
+                .unwrap_or_else(|| "Open to browse seasons and episode air dates".to_string());
+            info.Children()?
+                .Append(&styled_text(&status, 12.0, TEXT_MUTED, None)?)?;
+            mxc::Grid::SetColumn(&info, 0)?;
+            row.Children()?.Append(&info)?;
+
+            let open_btn = accent_button("Open Episodes")?;
+            let store_open = Arc::clone(store);
+            let id = item.id.clone();
+            let handler = mux::RoutedEventHandler::new(move |_s, _a| {
+                store_open.dispatch(AppAction::OpenDetail {
+                    r#type: "series".to_string(),
+                    id: id.clone(),
+                });
+                Ok(())
+            });
+            open_btn.Click(&handler)?;
+            mxc::Grid::SetColumn(&open_btn, 1)?;
+            row.Children()?.Append(&open_btn)?;
+
+            card.SetChild(&row)?;
+            stack.Children()?.Append(&card)?;
+        }
     }
 
-    let overlay = mxc::Grid::new()?;
-    overlay.SetBackground(&solid_brush(SURFACE_HERO_SCRIM)?)?;
-    overlay.SetPadding(mux::Thickness {
-        Left: 24.0,
-        Top: 24.0,
-        Right: 24.0,
-        Bottom: 24.0,
+    scroll.SetContent(&stack)?;
+    Ok(scroll.cast()?)
+}
+
+/// Dedicated Default Stremio Addons Manager view.
+fn build_addons_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIElement> {
+    let scroll = mxc::ScrollViewer::new()?;
+    scroll.SetVerticalScrollBarVisibility(mxc::ScrollBarVisibility::Auto)?;
+
+    let stack = mxc::StackPanel::new()?;
+    stack.SetSpacing(18.0)?;
+    stack.SetMargin(mux::Thickness {
+        Left: 28.0,
+        Top: 22.0,
+        Right: 28.0,
+        Bottom: 28.0,
     })?;
-    let overlay_col = overlay.ColumnDefinitions()?;
-    let c1 = mxc::ColumnDefinition::new()?;
-    c1.SetWidth(mux::GridLength {
-        Value: 184.0,
-        GridUnitType: mux::GridUnitType::Pixel,
-    })?;
-    overlay_col.Append(&c1)?;
-    let c2 = mxc::ColumnDefinition::new()?;
-    c2.SetWidth(mux::GridLength {
+    stack.SetMaxWidth(920.0)?;
+    stack.SetHorizontalAlignment(mux::HorizontalAlignment::Left)?;
+
+    stack.Children()?.Append(&page_title("Addons")?)?;
+
+    // + Add Addon bar
+    let install_card = surface_card()?;
+    let install_stack = mxc::StackPanel::new()?;
+    install_stack.SetSpacing(10.0)?;
+    install_stack
+        .Children()?
+        .Append(&section_title("Install Addon")?)?;
+    install_stack.Children()?.Append(&muted_text(
+        "Paste an addon manifest.json URL (or stremio:// link) here or directly into the top search bar.",
+    )?)?;
+
+    let input_row = mxc::Grid::new()?;
+    let cols = input_row.ColumnDefinitions()?;
+    let c0 = mxc::ColumnDefinition::new()?;
+    c0.SetWidth(mux::GridLength {
         Value: 1.0,
         GridUnitType: mux::GridUnitType::Star,
     })?;
-    overlay_col.Append(&c2)?;
+    let c1 = mxc::ColumnDefinition::new()?;
+    c1.SetWidth(mux::GridLength {
+        Value: 1.0,
+        GridUnitType: mux::GridUnitType::Auto,
+    })?;
+    cols.Append(&c0)?;
+    cols.Append(&c1)?;
+
+    let addon_box = mxc::TextBox::new()?;
+    addon_box.SetPlaceholderText(&h("https://.../manifest.json or stremio://..."))?;
+    addon_box.SetMargin(mux::Thickness {
+        Left: 0.0,
+        Top: 0.0,
+        Right: 10.0,
+        Bottom: 0.0,
+    })?;
+    mxc::Grid::SetColumn(&addon_box, 0)?;
+    input_row.Children()?.Append(&addon_box)?;
+
+    let add_btn = accent_button("+ Add Addon")?;
+    let store_add = Arc::clone(store);
+    let addon_box_ref = addon_box.clone();
+    let add_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+        let url = addon_box_ref.Text()?.to_string();
+        if !url.trim().is_empty() {
+            if url.trim().to_ascii_lowercase().starts_with("stremio://") {
+                store_add.dispatch(AppAction::HandleProtocolUri { uri: url });
+            } else {
+                store_add.dispatch(AppAction::AddAddon { manifest_url: url });
+            }
+        }
+        Ok(())
+    });
+    add_btn.Click(&add_handler)?;
+    mxc::Grid::SetColumn(&add_btn, 1)?;
+    input_row.Children()?.Append(&add_btn)?;
+
+    install_stack.Children()?.Append(&input_row)?;
+    install_card.SetChild(&install_stack)?;
+    stack.Children()?.Append(&install_card)?;
+
+    // Installed addons list
+    stack.Children()?.Append(&section_title(&format!(
+        "Installed Addons ({})",
+        state.addons.len()
+    ))?)?;
+
+    let can_remove = state.addons.len() > 1;
+    for addon in &state.addons {
+        let card = surface_card()?;
+        let row = mxc::Grid::new()?;
+        let cols = row.ColumnDefinitions()?;
+        let c0 = mxc::ColumnDefinition::new()?;
+        c0.SetWidth(mux::GridLength {
+            Value: 1.0,
+            GridUnitType: mux::GridUnitType::Star,
+        })?;
+        let c1 = mxc::ColumnDefinition::new()?;
+        c1.SetWidth(mux::GridLength {
+            Value: 1.0,
+            GridUnitType: mux::GridUnitType::Auto,
+        })?;
+        cols.Append(&c0)?;
+        cols.Append(&c1)?;
+
+        let info = mxc::StackPanel::new()?;
+        info.SetSpacing(4.0)?;
+        info.Children()?.Append(&styled_text(
+            &format!("{}  v{}", addon.manifest.name, addon.manifest.version),
+            16.0,
+            TEXT_PRIMARY,
+            Some(FONT_SEMIBOLD),
+        )?)?;
+        if let Some(desc) = &addon.manifest.description {
+            let d = styled_text(desc, 13.0, TEXT_SECONDARY, None)?;
+            d.SetTextWrapping(mux::TextWrapping::WrapWholeWords)?;
+            info.Children()?.Append(&d)?;
+        }
+        let resources: Vec<String> = addon
+            .manifest
+            .resources
+            .iter()
+            .map(|r| match r {
+                AddonResource::Name(n) => n.clone(),
+                AddonResource::Full { name, .. } => name.clone(),
+            })
+            .collect();
+        let meta_line = if resources.is_empty() {
+            addon.manifest_url.clone()
+        } else {
+            format!(
+                "Resources: {}  •  {}",
+                resources.join(", "),
+                addon.manifest_url
+            )
+        };
+        let url_tb = styled_text(&meta_line, 11.0, TEXT_MUTED, None)?;
+        url_tb.SetTextWrapping(mux::TextWrapping::WrapWholeWords)?;
+        info.Children()?.Append(&url_tb)?;
+        mxc::Grid::SetColumn(&info, 0)?;
+        row.Children()?.Append(&info)?;
+
+        if can_remove {
+            let rm_btn = mxc::Button::new()?;
+            rm_btn.SetContent(&text_content("Uninstall")?)?;
+            rm_btn.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+            let store_rm = Arc::clone(store);
+            let addon_id = addon.manifest.id.clone();
+            let rm_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+                store_rm.dispatch(AppAction::RemoveAddon {
+                    addon_id: addon_id.clone(),
+                });
+                Ok(())
+            });
+            rm_btn.Click(&rm_handler)?;
+            mxc::Grid::SetColumn(&rm_btn, 1)?;
+            row.Children()?.Append(&rm_btn)?;
+        }
+
+        card.SetChild(&row)?;
+        stack.Children()?.Append(&card)?;
+    }
+
+    scroll.SetContent(&stack)?;
+    Ok(scroll.cast()?)
+}
+
+fn build_search_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIElement> {
+    let scroll = mxc::ScrollViewer::new()?;
+    scroll.SetVerticalScrollBarVisibility(mxc::ScrollBarVisibility::Auto)?;
+    scroll.SetHorizontalScrollBarVisibility(mxc::ScrollBarVisibility::Disabled)?;
+
+    let stack = mxc::StackPanel::new()?;
+    stack.SetSpacing(20.0)?;
+    stack.SetMargin(mux::Thickness {
+        Left: 28.0,
+        Top: 22.0,
+        Right: 28.0,
+        Bottom: 28.0,
+    })?;
+
+    let title = if state.search_query.is_empty() {
+        "Search".to_string()
+    } else {
+        format!("Search: \"{}\"", state.search_query)
+    };
+    stack.Children()?.Append(&page_title(&title)?)?;
+
+    if state.loading && state.search_catalogs.is_empty() {
+        let ring = mxc::ProgressRing::new()?;
+        ring.SetIsActive(true)?;
+        ring.SetWidth(42.0)?;
+        ring.SetHeight(42.0)?;
+        stack.Children()?.Append(&ring)?;
+    }
+
+    for catalog in &state.search_catalogs {
+        let section = build_board_catalog_row(catalog, store)?;
+        stack.Children()?.Append(&section)?;
+    }
+
+    if !state.loading && state.search_catalogs.is_empty() {
+        let msg = if state.search_query.is_empty() {
+            "Use the centered search bar at the top to search movies, series, or paste an addon link."
+        } else {
+            "No results found across your installed addons."
+        };
+        stack.Children()?.Append(&muted_text(msg)?)?;
+    }
+
+    scroll.SetContent(&stack)?;
+    Ok(scroll.cast()?)
+}
+
+/// Default Stremio Detail Page: full-bleed backdrop + 2-column split (Left: Meta & Episodes | Right: Streams Panel).
+fn build_detail_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIElement> {
+    let Some(meta) = &state.selected_meta else {
+        let box_grid = mxc::Grid::new()?;
+        box_grid.SetPadding(mux::Thickness {
+            Left: 28.0,
+            Top: 22.0,
+            Right: 28.0,
+            Bottom: 22.0,
+        })?;
+        box_grid
+            .Children()?
+            .Append(&muted_text("No title selected.")?)?;
+        return Ok(box_grid.cast()?);
+    };
+
+    let root = mxc::Grid::new()?;
+
+    // Full-bleed background artwork + translucent scrim over Mica
+    if let Some(bg) = meta.background.as_ref().or(meta.poster.as_ref()) {
+        if let Some(bitmap) = cached_bitmap(bg, 1100) {
+            let bg_img = mxc::Image::new()?;
+            bg_img.SetStretch(mxm::Stretch::UniformToFill)?;
+            bg_img.SetSource(&bitmap)?;
+            root.Children()?.Append(&bg_img)?;
+        }
+    }
+    let scrim = mxc::Border::new()?;
+    scrim.SetBackground(&solid_brush(SURFACE_HERO_SCRIM)?)?;
+    root.Children()?.Append(&scrim)?;
+
+    // Classic Stremio 2-column split: Left Meta & Episodes (~56%) | Right Streams (~44%)
+    let split = mxc::Grid::new()?;
+    let cols = split.ColumnDefinitions()?;
+    let left_col = mxc::ColumnDefinition::new()?;
+    left_col.SetWidth(mux::GridLength {
+        Value: 1.15,
+        GridUnitType: mux::GridUnitType::Star,
+    })?;
+    let right_col = mxc::ColumnDefinition::new()?;
+    right_col.SetWidth(mux::GridLength {
+        Value: 0.85,
+        GridUnitType: mux::GridUnitType::Star,
+    })?;
+    cols.Append(&left_col)?;
+    cols.Append(&right_col)?;
+
+    // LEFT COLUMN: Title Info + Actions + Series Episodes
+    let left_scroll = mxc::ScrollViewer::new()?;
+    left_scroll.SetVerticalScrollBarVisibility(mxc::ScrollBarVisibility::Auto)?;
+    mxc::Grid::SetColumn(&left_scroll, 0)?;
+
+    let left_stack = mxc::StackPanel::new()?;
+    left_stack.SetSpacing(16.0)?;
+    left_stack.SetMargin(mux::Thickness {
+        Left: 28.0,
+        Top: 24.0,
+        Right: 20.0,
+        Bottom: 28.0,
+    })?;
+
+    // Poster + Primary Info Header
+    let header_grid = mxc::Grid::new()?;
+    let hcols = header_grid.ColumnDefinitions()?;
+    let hc0 = mxc::ColumnDefinition::new()?;
+    hc0.SetWidth(mux::GridLength {
+        Value: 168.0,
+        GridUnitType: mux::GridUnitType::Pixel,
+    })?;
+    let hc1 = mxc::ColumnDefinition::new()?;
+    hc1.SetWidth(mux::GridLength {
+        Value: 1.0,
+        GridUnitType: mux::GridUnitType::Star,
+    })?;
+    hcols.Append(&hc0)?;
+    hcols.Append(&hc1)?;
 
     let poster_border = mxc::Border::new()?;
-    poster_border.SetWidth(164.0)?;
-    poster_border.SetHeight(246.0)?;
-    poster_border.SetCornerRadius(corner_radius(8.0))?;
+    poster_border.SetWidth(152.0)?;
+    poster_border.SetHeight(228.0)?;
+    poster_border.SetCornerRadius(corner_radius(10.0))?;
     poster_border.SetBackground(&solid_brush(SURFACE_POSTER_FALLBACK)?)?;
+    poster_border.SetHorizontalAlignment(mux::HorizontalAlignment::Left)?;
     if let Some(poster) = &meta.poster {
-        let pimg = mxc::Image::new()?;
-        pimg.SetStretch(mxm::Stretch::UniformToFill)?;
         if let Some(bitmap) = cached_bitmap(poster, 240) {
+            let pimg = mxc::Image::new()?;
+            pimg.SetStretch(mxm::Stretch::UniformToFill)?;
             pimg.SetSource(&bitmap)?;
+            poster_border.SetChild(&pimg)?;
         }
-        poster_border.SetChild(&pimg)?;
     }
     mxc::Grid::SetColumn(&poster_border, 0)?;
-    overlay.Children()?.Append(&poster_border)?;
+    header_grid.Children()?.Append(&poster_border)?;
 
-    let info = mxc::StackPanel::new()?;
-    info.SetSpacing(8.0)?;
-    info.SetVerticalAlignment(mux::VerticalAlignment::Bottom)?;
-    mxc::Grid::SetColumn(&info, 1)?;
+    let info_stack = mxc::StackPanel::new()?;
+    info_stack.SetSpacing(8.0)?;
+    info_stack.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+    mxc::Grid::SetColumn(&info_stack, 1)?;
 
-    let name = styled_text(&meta.name, 34.0, TEXT_PRIMARY, Some(FONT_BOLD))?;
-    info.Children()?.Append(&name)?;
+    let name_tb = styled_text(&meta.name, 32.0, TEXT_PRIMARY, Some(FONT_BOLD))?;
+    name_tb.SetTextWrapping(mux::TextWrapping::WrapWholeWords)?;
+    info_stack.Children()?.Append(&name_tb)?;
 
-    let mut parts: Vec<String> = Vec::new();
+    let mut facts: Vec<String> = Vec::new();
     if let Some(y) = &meta.release_info {
-        parts.push(y.clone());
-    }
-    if let Some(r) = &meta.imdb_rating {
-        parts.push(format!("★ IMDb {r}"));
+        facts.push(y.clone());
     }
     if let Some(rt) = &meta.runtime {
-        parts.push(rt.clone());
+        facts.push(rt.clone());
     }
-    if !meta.genres.is_empty() {
-        parts.push(meta.genres.join(", "));
+    if let Some(r) = &meta.imdb_rating {
+        facts.push(format!("★ IMDb {r}"));
     }
-    let facts = styled_text(&parts.join("  •  "), 14.0, TEXT_SECONDARY, None)?;
-    info.Children()?.Append(&facts)?;
+    if !facts.is_empty() {
+        let facts_tb = styled_text(
+            &facts.join("   •   "),
+            14.0,
+            TEXT_SECONDARY,
+            Some(FONT_SEMIBOLD),
+        )?;
+        info_stack.Children()?.Append(&facts_tb)?;
+    }
 
+    if !meta.genres.is_empty() {
+        let genre_row = mxc::StackPanel::new()?;
+        genre_row.SetOrientation(mxc::Orientation::Horizontal)?;
+        genre_row.SetSpacing(6.0)?;
+        for g in meta.genres.iter().take(5) {
+            let pill = mxc::Border::new()?;
+            pill.SetBackground(&solid_brush(SURFACE_CARD_ELEVATED)?)?;
+            pill.SetBorderBrush(&solid_brush(BORDER_SUBTLE)?)?;
+            pill.SetBorderThickness(mux::Thickness {
+                Left: 1.0,
+                Top: 1.0,
+                Right: 1.0,
+                Bottom: 1.0,
+            })?;
+            pill.SetCornerRadius(corner_radius(12.0))?;
+            pill.SetPadding(mux::Thickness {
+                Left: 10.0,
+                Top: 3.0,
+                Right: 10.0,
+                Bottom: 3.0,
+            })?;
+            pill.SetChild(&styled_text(g, 11.0, TEXT_SECONDARY, None)?)?;
+            genre_row.Children()?.Append(&pill)?;
+        }
+        info_stack.Children()?.Append(&genre_row)?;
+    }
+
+    // Stremio action buttons: Watch / Add to Library / Trailer
     let actions = mxc::StackPanel::new()?;
     actions.SetOrientation(mxc::Orientation::Horizontal)?;
     actions.SetSpacing(10.0)?;
     actions.SetMargin(mux::Thickness {
         Left: 0.0,
-        Top: 10.0,
+        Top: 8.0,
         Right: 0.0,
         Bottom: 0.0,
     })?;
 
-    let load_streams_btn = mxc::Button::new()?;
-    load_streams_btn.SetContent(&text_content("Reload streams")?)?;
-    let store_streams = Arc::clone(store);
-    let meta_type = meta.r#type.clone().unwrap_or_else(|| "movie".to_string());
-    let stream_target_id = state
-        .selected_video_id
-        .clone()
-        .unwrap_or_else(|| meta.id.clone());
-    let streams_handler = mux::RoutedEventHandler::new(move |_s, _a| {
-        store_streams.dispatch(AppAction::LoadStreams {
-            r#type: meta_type.clone(),
-            id: stream_target_id.clone(),
+    if let Some(first_stream) = state.selected_streams.first() {
+        let play_btn = accent_button("▶  Watch Now")?;
+        let store_play = Arc::clone(store);
+        let first_clone = first_stream.clone();
+        let server_url = state.preferences.streaming_server_url.clone();
+        let play_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+            trigger_stream_playback(&first_clone, &server_url, &store_play);
+            Ok(())
         });
-        Ok(())
-    });
-    load_streams_btn.Click(&streams_handler)?;
-    actions.Children()?.Append(&load_streams_btn)?;
+        play_btn.Click(&play_handler)?;
+        actions.Children()?.Append(&play_btn)?;
+    }
 
     let in_library = state.is_in_library(&meta.id);
-    let library_btn = mxc::Button::new()?;
-    library_btn.SetContent(&text_content(if in_library {
-        "Remove from Library"
+    let lib_btn = mxc::Button::new()?;
+    lib_btn.SetContent(&text_content(if in_library {
+        "✓  In Library"
     } else {
-        "Add to Library"
+        "+  Add to Library"
+    })?)?;
+    lib_btn.SetCornerRadius(corner_radius(18.0))?;
+    lib_btn.SetPadding(mux::Thickness {
+        Left: 16.0,
+        Top: 8.0,
+        Right: 16.0,
+        Bottom: 8.0,
+    })?;
+    lib_btn.SetBackground(&solid_brush(if in_library {
+        0x38_22_B3_65
+    } else {
+        SURFACE_CARD_ELEVATED
+    })?)?;
+    lib_btn.SetBorderBrush(&solid_brush(if in_library {
+        STREMIO_GREEN
+    } else {
+        BORDER_SUBTLE
     })?)?;
     let store_lib = Arc::clone(store);
     let meta_clone = meta.clone();
@@ -1158,149 +2014,48 @@ fn build_detail_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
         });
         Ok(())
     });
-    library_btn.Click(&lib_handler)?;
-    actions.Children()?.Append(&library_btn)?;
+    lib_btn.Click(&lib_handler)?;
+    actions.Children()?.Append(&lib_btn)?;
 
-    info.Children()?.Append(&actions)?;
-    overlay.Children()?.Append(&info)?;
-    hero.Children()?.Append(&overlay)?;
-    root.Children()?.Append(&hero)?;
+    if let Some(trailer_id) = meta
+        .trailers
+        .iter()
+        .find_map(|t| t.source.as_deref())
+        .filter(|s| !s.trim().is_empty())
+    {
+        let tr_btn = mxc::Button::new()?;
+        tr_btn.SetContent(&text_content("Trailer")?)?;
+        tr_btn.SetCornerRadius(corner_radius(18.0))?;
+        tr_btn.SetPadding(mux::Thickness {
+            Left: 14.0,
+            Top: 8.0,
+            Right: 14.0,
+            Bottom: 8.0,
+        })?;
+        tr_btn.SetBackground(&solid_brush(SURFACE_CARD_ELEVATED)?)?;
+        let url = format!("https://www.youtube.com/watch?v={trailer_id}");
+        let tr_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+            let _ = open_uri(&url);
+            Ok(())
+        });
+        tr_btn.Click(&tr_handler)?;
+        actions.Children()?.Append(&tr_btn)?;
+    }
+
+    info_stack.Children()?.Append(&actions)?;
+    header_grid.Children()?.Append(&info_stack)?;
+    left_stack.Children()?.Append(&header_grid)?;
 
     if let Some(desc) = &meta.description {
-        let desc_tb = styled_text(desc, 15.0, TEXT_SECONDARY, None)?;
+        let desc_tb = styled_text(desc, 14.0, TEXT_SECONDARY, None)?;
         desc_tb.SetTextWrapping(mux::TextWrapping::WrapWholeWords)?;
-        root.Children()?.Append(&desc_tb)?;
+        left_stack.Children()?.Append(&desc_tb)?;
     }
 
-    // Embedded native Windows 11 Media Foundation + GPU playback stage when a stream is selected
-    if let Some(active) = &state.active_stream {
-        root.Children()?
-            .Append(&section_title("StremioRS Player")?)?;
-
-        let server_url = state.preferences.streaming_server_url.as_str();
-        let embedded_url = active.embedded_playback_url(Some(server_url));
-        let launch_uri = active.launch_uri();
-
-        let player_card = surface_card()?;
-        let player_stack = mxc::StackPanel::new()?;
-        player_stack.SetSpacing(10.0)?;
-
-        let title_line = styled_text(
-            &format!("{} — {}", meta.name, active.display_title()),
-            15.0,
-            TEXT_PRIMARY,
-            Some(FONT_SEMIBOLD),
-        )?;
-        player_stack.Children()?.Append(&title_line)?;
-
-        let playback_panel = mxc::SwapChainPanel::new()?;
-        playback_panel.SetWidth(960.0)?;
-        playback_panel.SetHeight(540.0)?;
-        playback_panel.SetHorizontalAlignment(mux::HorizontalAlignment::Left)?;
-        player_stack.Children()?.Append(&playback_panel)?;
-
-        if let Some(ref play_url) = embedded_url {
-            if let Err(err) = player::attach_and_play(
-                &playback_panel,
-                play_url,
-                &meta.name,
-                meta.poster.as_deref(),
-            ) {
-                tracing::warn!("Native Windows MediaPlayer fallback to DX12 surface: {err}");
-                let _ = crate::dx12::attach(&playback_panel);
-            }
-        } else {
-            let _ = crate::dx12::attach(&playback_panel);
-        }
-
-        // Native Windows 11 transport bar
-        let controls = mxc::StackPanel::new()?;
-        controls.SetOrientation(mxc::Orientation::Horizontal)?;
-        controls.SetSpacing(8.0)?;
-
-        if embedded_url.is_some() {
-            let play_btn = mxc::Button::new()?;
-            play_btn.SetContent(&text_content("Play / Pause")?)?;
-            let play_handler = mux::RoutedEventHandler::new(move |_s, _a| {
-                let _ = player::toggle_play_pause();
-                Ok(())
-            });
-            play_btn.Click(&play_handler)?;
-            controls.Children()?.Append(&play_btn)?;
-
-            let back15 = mxc::Button::new()?;
-            back15.SetContent(&text_content("-15s")?)?;
-            let back15_handler = mux::RoutedEventHandler::new(move |_s, _a| {
-                player::seek_relative(-15);
-                Ok(())
-            });
-            back15.Click(&back15_handler)?;
-            controls.Children()?.Append(&back15)?;
-
-            let fwd15 = mxc::Button::new()?;
-            fwd15.SetContent(&text_content("+15s")?)?;
-            let fwd15_handler = mux::RoutedEventHandler::new(move |_s, _a| {
-                player::seek_relative(15);
-                Ok(())
-            });
-            fwd15.Click(&fwd15_handler)?;
-            controls.Children()?.Append(&fwd15)?;
-
-            let mute_btn = mxc::Button::new()?;
-            mute_btn.SetContent(&text_content("Mute / Unmute")?)?;
-            let mute_handler = mux::RoutedEventHandler::new(move |_s, _a| {
-                let _ = player::toggle_mute();
-                Ok(())
-            });
-            mute_btn.Click(&mute_handler)?;
-            controls.Children()?.Append(&mute_btn)?;
-
-            let fs_btn = mxc::Button::new()?;
-            fs_btn.SetContent(&text_content("Fullscreen")?)?;
-            let fs_handler = mux::RoutedEventHandler::new(move |_s, _a| {
-                UI.with(|ui| {
-                    if let Some(handles) = ui.borrow().as_ref() {
-                        if let Some(app_win) = handles.app_window.as_ref() {
-                            let _ = toggle_fullscreen(app_win);
-                        }
-                    }
-                });
-                Ok(())
-            });
-            fs_btn.Click(&fs_handler)?;
-            controls.Children()?.Append(&fs_btn)?;
-
-            let stop_btn = mxc::Button::new()?;
-            stop_btn.SetContent(&text_content("Stop")?)?;
-            let stop_handler = mux::RoutedEventHandler::new(move |_s, _a| {
-                player::shutdown();
-                Ok(())
-            });
-            stop_btn.Click(&stop_handler)?;
-            controls.Children()?.Append(&stop_btn)?;
-        }
-
-        if let Some(uri) = launch_uri {
-            let ext_btn = mxc::Button::new()?;
-            ext_btn.SetContent(&text_content("Open in External Player")?)?;
-            let uri_clone = uri.clone();
-            let ext_handler = mux::RoutedEventHandler::new(move |_s, _a| {
-                let _ = open_uri(&uri_clone);
-                Ok(())
-            });
-            ext_btn.Click(&ext_handler)?;
-            controls.Children()?.Append(&ext_btn)?;
-        }
-
-        player_stack.Children()?.Append(&controls)?;
-        player_card.SetChild(&player_stack)?;
-        root.Children()?.Append(&player_card)?;
-    }
-
-    // Series season & episode picker
+    // Series Seasons & Episodes (in left column, matching default Stremio!)
     let seasons = meta.seasons();
     if !seasons.is_empty() {
-        root.Children()?.Append(&section_title("Episodes")?)?;
+        left_stack.Children()?.Append(&section_title("Episodes")?)?;
 
         let season_scroll = mxc::ScrollViewer::new()?;
         season_scroll.SetHorizontalScrollBarVisibility(mxc::ScrollBarVisibility::Auto)?;
@@ -1327,7 +2082,7 @@ fn build_detail_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
             season_row.Children()?.Append(&btn)?;
         }
         season_scroll.SetContent(&season_row)?;
-        root.Children()?.Append(&season_scroll)?;
+        left_stack.Children()?.Append(&season_scroll)?;
 
         let ep_list = mxc::StackPanel::new()?;
         ep_list.SetSpacing(6.0)?;
@@ -1338,9 +2093,9 @@ fn build_detail_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
             ep_btn.SetHorizontalAlignment(mux::HorizontalAlignment::Stretch)?;
             ep_btn.SetHorizontalContentAlignment(mux::HorizontalAlignment::Left)?;
             ep_btn.SetPadding(mux::Thickness {
-                Left: 14.0,
+                Left: 12.0,
                 Top: 10.0,
-                Right: 14.0,
+                Right: 12.0,
                 Bottom: 10.0,
             })?;
             ep_btn.SetBackground(&solid_brush(if is_selected {
@@ -1357,23 +2112,26 @@ fn build_detail_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
 
             let ep_stack = mxc::StackPanel::new()?;
             ep_stack.SetSpacing(3.0)?;
-            let ep_heading = match (ep.episode, ep.title.as_deref()) {
+            let heading = match (ep.episode, ep.title.as_deref()) {
                 (Some(num), Some(t)) => format!("E{num}  •  {t}"),
                 (Some(num), None) => format!("Episode {num}"),
                 (None, Some(t)) => t.to_string(),
                 (None, None) => ep.id.clone(),
             };
-            let ep_title = styled_text(&ep_heading, 14.0, TEXT_PRIMARY, Some(FONT_SEMIBOLD))?;
-            ep_stack.Children()?.Append(&ep_title)?;
-
-            if let Some(overview) = &ep.overview {
-                let ov = styled_text(overview, 12.0, TEXT_MUTED, None)?;
-                ov.SetTextWrapping(mux::TextWrapping::WrapWholeWords)?;
-                ov.SetMaxLines(2)?;
-                ep_stack.Children()?.Append(&ov)?;
+            ep_stack.Children()?.Append(&styled_text(
+                &heading,
+                14.0,
+                TEXT_PRIMARY,
+                Some(FONT_SEMIBOLD),
+            )?)?;
+            if let Some(ov) = &ep.overview {
+                let ov_tb = styled_text(ov, 12.0, TEXT_MUTED, None)?;
+                ov_tb.SetTextWrapping(mux::TextWrapping::WrapWholeWords)?;
+                ov_tb.SetMaxLines(2)?;
+                ep_stack.Children()?.Append(&ov_tb)?;
             }
-
             ep_btn.SetContent(&ep_stack)?;
+
             let store_ep = Arc::clone(store);
             let target_type = media_type.clone();
             let video_id = ep.id.clone();
@@ -1387,33 +2145,279 @@ fn build_detail_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
             ep_btn.Click(&handler)?;
             ep_list.Children()?.Append(&ep_btn)?;
         }
-        root.Children()?.Append(&ep_list)?;
+        left_stack.Children()?.Append(&ep_list)?;
     }
 
-    // Streams section
-    root.Children()?.Append(&section_title("Streams")?)?;
+    left_scroll.SetContent(&left_stack)?;
+    split.Children()?.Append(&left_scroll)?;
+
+    // RIGHT COLUMN: Default Stremio Streams Side Panel
+    let right_border = mxc::Border::new()?;
+    right_border.SetBackground(&solid_brush(SURFACE_RAIL)?)?;
+    right_border.SetBorderBrush(&solid_brush(BORDER_SUBTLE)?)?;
+    right_border.SetBorderThickness(mux::Thickness {
+        Left: 1.0,
+        Top: 0.0,
+        Right: 0.0,
+        Bottom: 0.0,
+    })?;
+    mxc::Grid::SetColumn(&right_border, 1)?;
+
+    let right_scroll = mxc::ScrollViewer::new()?;
+    right_scroll.SetVerticalScrollBarVisibility(mxc::ScrollBarVisibility::Auto)?;
+
+    let right_stack = mxc::StackPanel::new()?;
+    right_stack.SetSpacing(12.0)?;
+    right_stack.SetMargin(mux::Thickness {
+        Left: 20.0,
+        Top: 22.0,
+        Right: 22.0,
+        Bottom: 24.0,
+    })?;
+
+    let stream_header_text = match (&state.selected_season, &state.selected_video_id) {
+        (Some(s), Some(vid)) => format!("Streams  •  S{s} ({vid})"),
+        _ => format!("Streams ({})", state.selected_streams.len()),
+    };
+    let reload_store = Arc::clone(store);
+    let reload_type = meta.r#type.clone().unwrap_or_else(|| "movie".to_string());
+    let reload_id = state
+        .selected_video_id
+        .clone()
+        .unwrap_or_else(|| meta.id.clone());
+    let s_header = row_header(&stream_header_text, "Reload", move || {
+        reload_store.dispatch(AppAction::LoadStreams {
+            r#type: reload_type.clone(),
+            id: reload_id.clone(),
+        });
+    })?;
+    right_stack.Children()?.Append(&s_header)?;
 
     if state.selected_streams.is_empty() {
         let hint = if state.loading {
-            "Querying installed addons concurrently for streams..."
+            "Searching your installed addons for streams..."
         } else {
-            "No streams available yet. Install a stream addon in Settings or click \"Reload streams\"."
+            "No streams found for this title. Install a stream addon in the Addons tab."
         };
-        root.Children()?.Append(&muted_text(hint)?)?;
+        right_stack.Children()?.Append(&muted_text(hint)?)?;
     } else {
-        let list = mxc::StackPanel::new()?;
-        list.SetSpacing(8.0)?;
         let server_url = state.preferences.streaming_server_url.clone();
-        for stream in state.selected_streams.iter().take(30) {
+        for stream in state.selected_streams.iter().take(40) {
             let is_active = state.active_stream.as_ref() == Some(stream);
             let card = build_stream_button(stream, is_active, &server_url, store)?;
-            list.Children()?.Append(&card)?;
+            right_stack.Children()?.Append(&card)?;
         }
-        root.Children()?.Append(&list)?;
     }
 
-    scroll.SetContent(&root)?;
-    Ok(scroll.cast()?)
+    right_scroll.SetContent(&right_stack)?;
+    right_border.SetChild(&right_scroll)?;
+    split.Children()?.Append(&right_border)?;
+
+    root.Children()?.Append(&split)?;
+    Ok(root.cast()?)
+}
+
+/// Dedicated Default Stremio Cinema Player View backed by DirectX 12 + Windows Media Foundation + SMTC.
+fn build_player_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIElement> {
+    let root = mxc::Grid::new()?;
+    root.SetBackground(&solid_brush(0xFF_05_05_09)?)?;
+
+    let rows = root.RowDefinitions()?;
+    let top_row = mxc::RowDefinition::new()?;
+    top_row.SetHeight(mux::GridLength {
+        Value: 52.0,
+        GridUnitType: mux::GridUnitType::Pixel,
+    })?;
+    let video_row = mxc::RowDefinition::new()?;
+    video_row.SetHeight(mux::GridLength {
+        Value: 1.0,
+        GridUnitType: mux::GridUnitType::Star,
+    })?;
+    let bar_row = mxc::RowDefinition::new()?;
+    bar_row.SetHeight(mux::GridLength {
+        Value: 64.0,
+        GridUnitType: mux::GridUnitType::Pixel,
+    })?;
+    rows.Append(&top_row)?;
+    rows.Append(&video_row)?;
+    rows.Append(&bar_row)?;
+
+    let title_str = state
+        .selected_meta
+        .as_ref()
+        .map(|m| m.name.as_str())
+        .unwrap_or("StremioRS Player");
+    let stream_label = state
+        .active_stream
+        .as_ref()
+        .map(|s| s.display_title())
+        .unwrap_or_else(|| "DirectX 12 Stream".to_string());
+
+    // Top player bar
+    let top_bar = mxc::Grid::new()?;
+    top_bar.SetBackground(&solid_brush(SURFACE_PLAYER_BAR)?)?;
+    top_bar.SetPadding(mux::Thickness {
+        Left: 18.0,
+        Top: 8.0,
+        Right: 18.0,
+        Bottom: 8.0,
+    })?;
+    mxc::Grid::SetRow(&top_bar, 0)?;
+
+    let top_stack = mxc::StackPanel::new()?;
+    top_stack.SetOrientation(mxc::Orientation::Horizontal)?;
+    top_stack.SetSpacing(14.0)?;
+    top_stack.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+
+    let close_btn = mxc::Button::new()?;
+    close_btn.SetContent(&text_content("←  Back to Details")?)?;
+    let store_close = Arc::clone(store);
+    let close_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+        player::shutdown();
+        store_close.dispatch(AppAction::ClosePlayer);
+        Ok(())
+    });
+    close_btn.Click(&close_handler)?;
+    top_stack.Children()?.Append(&close_btn)?;
+
+    let title_tb = styled_text(
+        &format!("{title_str}  —  {stream_label}"),
+        15.0,
+        TEXT_PRIMARY,
+        Some(FONT_SEMIBOLD),
+    )?;
+    title_tb.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+    top_stack.Children()?.Append(&title_tb)?;
+    top_bar.Children()?.Append(&top_stack)?;
+    root.Children()?.Append(&top_bar)?;
+
+    // Center full-area DirectX 12 SwapChainPanel
+    let playback_panel = mxc::SwapChainPanel::new()?;
+    playback_panel.SetHorizontalAlignment(mux::HorizontalAlignment::Stretch)?;
+    playback_panel.SetVerticalAlignment(mux::VerticalAlignment::Stretch)?;
+    mxc::Grid::SetRow(&playback_panel, 1)?;
+    root.Children()?.Append(&playback_panel)?;
+
+    let server_url = state.preferences.streaming_server_url.as_str();
+    let embedded_url = state
+        .active_stream
+        .as_ref()
+        .and_then(|s| s.embedded_playback_url(Some(server_url)));
+    let launch_uri = state.active_stream.as_ref().and_then(|s| s.launch_uri());
+    let poster = state
+        .selected_meta
+        .as_ref()
+        .and_then(|m| m.poster.as_deref());
+
+    if let Some(ref play_url) = embedded_url {
+        if let Err(err) = player::attach_and_play(&playback_panel, play_url, title_str, poster) {
+            tracing::warn!("DirectX 12 MediaPlayer fallback to DX12 clear surface: {err}");
+            let _ = crate::dx12::attach(&playback_panel);
+        }
+    } else {
+        let _ = crate::dx12::attach(&playback_panel);
+    }
+
+    // Bottom Stremio floating-style transport control bar
+    let bottom_bar = mxc::Grid::new()?;
+    bottom_bar.SetBackground(&solid_brush(SURFACE_PLAYER_BAR)?)?;
+    bottom_bar.SetPadding(mux::Thickness {
+        Left: 24.0,
+        Top: 10.0,
+        Right: 24.0,
+        Bottom: 10.0,
+    })?;
+    mxc::Grid::SetRow(&bottom_bar, 2)?;
+
+    let controls = mxc::StackPanel::new()?;
+    controls.SetOrientation(mxc::Orientation::Horizontal)?;
+    controls.SetSpacing(10.0)?;
+    controls.SetHorizontalAlignment(mux::HorizontalAlignment::Center)?;
+    controls.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+
+    let play_btn = accent_button("Play / Pause")?;
+    let play_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+        let _ = player::toggle_play_pause();
+        Ok(())
+    });
+    play_btn.Click(&play_handler)?;
+    controls.Children()?.Append(&play_btn)?;
+
+    let back15 = mxc::Button::new()?;
+    back15.SetContent(&text_content("-15s")?)?;
+    let back15_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+        player::seek_relative(-15);
+        Ok(())
+    });
+    back15.Click(&back15_handler)?;
+    controls.Children()?.Append(&back15)?;
+
+    let fwd15 = mxc::Button::new()?;
+    fwd15.SetContent(&text_content("+15s")?)?;
+    let fwd15_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+        player::seek_relative(15);
+        Ok(())
+    });
+    fwd15.Click(&fwd15_handler)?;
+    controls.Children()?.Append(&fwd15)?;
+
+    let mute_btn = mxc::Button::new()?;
+    mute_btn.SetContent(&text_content("Mute")?)?;
+    let mute_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+        let _ = player::toggle_mute();
+        Ok(())
+    });
+    mute_btn.Click(&mute_handler)?;
+    controls.Children()?.Append(&mute_btn)?;
+
+    let fs_btn = mxc::Button::new()?;
+    fs_btn.SetContent(&text_content("Fullscreen")?)?;
+    let fs_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+        UI.with(|ui| {
+            if let Some(handles) = ui.borrow().as_ref() {
+                if let Some(app_win) = handles.app_window.as_ref() {
+                    let _ = toggle_fullscreen(app_win);
+                }
+            }
+        });
+        Ok(())
+    });
+    fs_btn.Click(&fs_handler)?;
+    controls.Children()?.Append(&fs_btn)?;
+
+    if let Some(uri) = launch_uri {
+        let ext_btn = mxc::Button::new()?;
+        ext_btn.SetContent(&text_content("Open External")?)?;
+        let ext_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+            let _ = open_uri(&uri);
+            Ok(())
+        });
+        ext_btn.Click(&ext_handler)?;
+        controls.Children()?.Append(&ext_btn)?;
+    }
+
+    bottom_bar.Children()?.Append(&controls)?;
+    root.Children()?.Append(&bottom_bar)?;
+
+    Ok(root.cast()?)
+}
+
+fn trigger_stream_playback(stream: &Stream, streaming_server_url: &str, store: &Arc<AppStore>) {
+    if stream
+        .embedded_playback_url(Some(streaming_server_url))
+        .is_some()
+    {
+        store.dispatch(AppAction::PlayStream {
+            stream: stream.clone(),
+        });
+    } else {
+        if let Some(uri) = stream.launch_uri() {
+            let _ = open_uri(&uri);
+        }
+        store.dispatch(AppAction::SelectStream {
+            stream: stream.clone(),
+        });
+    }
 }
 
 fn build_stream_button(
@@ -1435,12 +2439,12 @@ fn build_stream_button(
     } else {
         BORDER_SUBTLE
     })?)?;
-    btn.SetCornerRadius(corner_radius(8.0))?;
+    btn.SetCornerRadius(corner_radius(10.0))?;
     btn.SetPadding(mux::Thickness {
         Left: 14.0,
-        Top: 10.0,
+        Top: 12.0,
         Right: 14.0,
-        Bottom: 10.0,
+        Bottom: 12.0,
     })?;
 
     let sp = mxc::StackPanel::new()?;
@@ -1452,7 +2456,7 @@ fn build_stream_button(
     let badge = if stream.url.is_some() {
         "DIRECTX 12"
     } else if stream.info_hash.is_some() && can_embed {
-        "SERVER / MAGNET"
+        "DIRECTX 12 / SERVER"
     } else if stream.info_hash.is_some() {
         "MAGNET"
     } else if stream.yt_id.is_some() {
@@ -1481,14 +2485,7 @@ fn build_stream_button(
     let stream_clone = stream.clone();
     let server = streaming_server_url.to_string();
     let handler = mux::RoutedEventHandler::new(move |_s, _a| {
-        if stream_clone.embedded_playback_url(Some(&server)).is_none() {
-            if let Some(uri) = stream_clone.launch_uri() {
-                let _ = open_uri(&uri);
-            }
-        }
-        store_clone.dispatch(AppAction::SelectStream {
-            stream: stream_clone.clone(),
-        });
+        trigger_stream_playback(&stream_clone, &server, &store_clone);
         Ok(())
     });
     btn.Click(&handler)?;
@@ -1504,21 +2501,96 @@ fn build_settings_page(
 ) -> Result<mux::UIElement> {
     let scroll = mxc::ScrollViewer::new()?;
     let panel = mxc::StackPanel::new()?;
-    panel.SetSpacing(16.0)?;
-    panel.SetMaxWidth(760.0)?;
+    panel.SetSpacing(18.0)?;
+    panel.SetMaxWidth(780.0)?;
     panel.SetHorizontalAlignment(mux::HorizontalAlignment::Left)?;
+    panel.SetMargin(mux::Thickness {
+        Left: 28.0,
+        Top: 22.0,
+        Right: 28.0,
+        Bottom: 28.0,
+    })?;
 
     panel.Children()?.Append(&page_title("Settings")?)?;
 
-    // Windows 11 Mica appearance card
+    // 1. Account (General)
+    let acct_card = surface_card()?;
+    let acct_stack = mxc::StackPanel::new()?;
+    acct_stack.SetSpacing(10.0)?;
+    acct_stack
+        .Children()?
+        .Append(&section_title("General  •  Stremio Account")?)?;
+
+    if let Some(email) = &state.credentials.email {
+        acct_stack
+            .Children()?
+            .Append(&muted_text(&format!("Signed in as {email}"))?)?;
+
+        let acct_actions = mxc::StackPanel::new()?;
+        acct_actions.SetOrientation(mxc::Orientation::Horizontal)?;
+        acct_actions.SetSpacing(10.0)?;
+
+        let sync_btn = accent_button("Sync Library & Addons")?;
+        let store_sync = Arc::clone(store);
+        let sync_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+            store_sync.dispatch(AppAction::LoadLibrary);
+            Ok(())
+        });
+        sync_btn.Click(&sync_handler)?;
+        acct_actions.Children()?.Append(&sync_btn)?;
+
+        let logout_btn = mxc::Button::new()?;
+        logout_btn.SetContent(&text_content("Sign out")?)?;
+        let store_out = Arc::clone(store);
+        let logout_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+            store_out.dispatch(AppAction::Logout);
+            Ok(())
+        });
+        logout_btn.Click(&logout_handler)?;
+        acct_actions.Children()?.Append(&logout_btn)?;
+
+        acct_stack.Children()?.Append(&acct_actions)?;
+    } else {
+        acct_stack.Children()?.Append(&muted_text(
+            "Sign in with your Stremio account to sync your installed addons and Library across devices.",
+        )?)?;
+
+        let email_box = mxc::TextBox::new()?;
+        email_box.SetHeader(&text_content("Email")?)?;
+        email_box.SetPlaceholderText(&h("you@example.com"))?;
+        acct_stack.Children()?.Append(&email_box)?;
+
+        let pass_box = mxc::PasswordBox::new()?;
+        pass_box.SetHeader(&text_content("Password")?)?;
+        acct_stack.Children()?.Append(&pass_box)?;
+
+        let login_btn = accent_button("Sign in")?;
+        let store_login = Arc::clone(store);
+        let email_box_ref = email_box.clone();
+        let pass_box_ref = pass_box.clone();
+        let login_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+            let email = email_box_ref.Text()?.to_string();
+            let password = pass_box_ref.Password()?.to_string();
+            if !email.is_empty() && !password.is_empty() {
+                store_login.dispatch(AppAction::Login { email, password });
+            }
+            Ok(())
+        });
+        login_btn.Click(&login_handler)?;
+        acct_stack.Children()?.Append(&login_btn)?;
+    }
+    acct_card.SetChild(&acct_stack)?;
+    panel.Children()?.Append(&acct_card)?;
+
+    // 2. Interface (Windows 11 Native Mica)
     let mica_card = surface_card()?;
     let mica_stack = mxc::StackPanel::new()?;
     mica_stack.SetSpacing(10.0)?;
     mica_stack
         .Children()?
-        .Append(&section_title("Windows 11 Appearance & Mica")?)?;
+        .Append(&section_title("Interface  •  Windows 11 Native Mica")?)?;
     mica_stack.Children()?.Append(&muted_text(&format!(
-        "Active material: {backdrop_label}  •  StremioRS Native WinUI 3"
+        "Active backdrop: {backdrop_label}  •  StremioRS WinUI 3"
     ))?)?;
 
     let mica_row = mxc::StackPanel::new()?;
@@ -1553,15 +2625,15 @@ fn build_settings_page(
     mica_card.SetChild(&mica_stack)?;
     panel.Children()?.Append(&mica_card)?;
 
-    // Native playback / streaming server card
+    // 3. Player & DirectX 12 Streaming Server
     let player_card = surface_card()?;
     let player_stack = mxc::StackPanel::new()?;
     player_stack.SetSpacing(10.0)?;
     player_stack
         .Children()?
-        .Append(&section_title("Playback & Local Streaming Server")?)?;
+        .Append(&section_title("Player  •  DirectX 12 & Streaming Server")?)?;
     player_stack.Children()?.Append(&muted_text(
-        "Direct HTTP/HTTPS streams render natively through DirectX 12 (SwapChainPanel + Windows Media Foundation) with Windows 11 media controls. Optionally point torrent infoHash streams to a local Stremio streaming server.",
+        "Video frames render natively through DirectX 12 (SwapChainPanel + Windows Media Foundation) with Windows 11 media flyout controls. Set a local Stremio streaming server URL to play torrent infoHash streams inline.",
     )?)?;
 
     let server_box = mxc::TextBox::new()?;
@@ -1570,8 +2642,7 @@ fn build_settings_page(
     server_box.SetText(&h(&state.preferences.streaming_server_url))?;
     player_stack.Children()?.Append(&server_box)?;
 
-    let save_server_btn = mxc::Button::new()?;
-    save_server_btn.SetContent(&text_content("Save streaming server")?)?;
+    let save_server_btn = accent_button("Save Streaming Server")?;
     let store_srv = Arc::clone(store);
     let server_box_ref = server_box.clone();
     let srv_handler = mux::RoutedEventHandler::new(move |_s, _a| {
@@ -1588,171 +2659,140 @@ fn build_settings_page(
     player_card.SetChild(&player_stack)?;
     panel.Children()?.Append(&player_card)?;
 
-    // Account card
-    let acct_card = surface_card()?;
-    let acct_stack = mxc::StackPanel::new()?;
-    acct_stack.SetSpacing(10.0)?;
-    acct_stack
-        .Children()?
-        .Append(&section_title("Stremio Account")?)?;
+    scroll.SetContent(&panel)?;
+    Ok(scroll.cast()?)
+}
 
-    if let Some(email) = &state.credentials.email {
-        acct_stack
-            .Children()?
-            .Append(&muted_text(&format!("Signed in as {email}"))?)?;
+fn build_library_card(item: &LibraryItem, store: &Arc<AppStore>) -> Result<mux::UIElement> {
+    let subtitle = match item.progress_fraction() {
+        Some(pct) => format!("{}  •  {}%", item.r#type, (pct * 100.0).round() as u32),
+        None => item.r#type.clone(),
+    };
+    let catalog_item = CatalogItem {
+        id: item.id.clone(),
+        r#type: Some(item.r#type.clone()),
+        name: if item.name.is_empty() {
+            item.id.clone()
+        } else {
+            item.name.clone()
+        },
+        poster: item.poster.clone(),
+        poster_shape: item.poster_shape.clone(),
+        background: None,
+        logo: None,
+        description: None,
+        release_info: Some(subtitle),
+        imdb_rating: None,
+        genres: Vec::new(),
+    };
+    build_poster_card(&catalog_item, &item.r#type, false, store, None)
+}
 
-        let acct_actions = mxc::StackPanel::new()?;
-        acct_actions.SetOrientation(mxc::Orientation::Horizontal)?;
-        acct_actions.SetSpacing(10.0)?;
+#[derive(Clone, Copy)]
+enum PosterClickMode {
+    Preview,
+}
 
-        let sync_btn = mxc::Button::new()?;
-        sync_btn.SetContent(&text_content("Sync Library")?)?;
-        let store_sync = Arc::clone(store);
-        let sync_handler = mux::RoutedEventHandler::new(move |_s, _a| {
-            store_sync.dispatch(AppAction::LoadLibrary);
-            Ok(())
-        });
-        sync_btn.Click(&sync_handler)?;
-        acct_actions.Children()?.Append(&sync_btn)?;
-
-        let logout_btn = mxc::Button::new()?;
-        logout_btn.SetContent(&text_content("Sign out")?)?;
-        let store_out = Arc::clone(store);
-        let logout_handler = mux::RoutedEventHandler::new(move |_s, _a| {
-            store_out.dispatch(AppAction::Logout);
-            Ok(())
-        });
-        logout_btn.Click(&logout_handler)?;
-        acct_actions.Children()?.Append(&logout_btn)?;
-
-        acct_stack.Children()?.Append(&acct_actions)?;
+fn build_poster_card(
+    item: &CatalogItem,
+    fallback_type: &str,
+    selected: bool,
+    store: &Arc<AppStore>,
+    click_mode: Option<PosterClickMode>,
+) -> Result<mux::UIElement> {
+    let btn = mxc::Button::new()?;
+    btn.SetPadding(mux::Thickness {
+        Left: 6.0,
+        Top: 6.0,
+        Right: 6.0,
+        Bottom: 8.0,
+    })?;
+    btn.SetBackground(&solid_brush(if selected {
+        SURFACE_CARD_ACTIVE
     } else {
-        acct_stack.Children()?.Append(&muted_text(
-            "Not signed in. Browse publicly or sign in to sync your Stremio addons and library.",
-        )?)?;
+        SURFACE_CARD
+    })?)?;
+    btn.SetBorderBrush(&solid_brush(if selected {
+        BORDER_ACCENT
+    } else {
+        BORDER_SUBTLE
+    })?)?;
+    btn.SetBorderThickness(mux::Thickness {
+        Left: 1.0,
+        Top: 1.0,
+        Right: 1.0,
+        Bottom: 1.0,
+    })?;
+    btn.SetCornerRadius(corner_radius(10.0))?;
 
-        let email_box = mxc::TextBox::new()?;
-        email_box.SetHeader(&text_content("Email")?)?;
-        email_box.SetPlaceholderText(&h("you@example.com"))?;
-        acct_stack.Children()?.Append(&email_box)?;
+    let card = mxc::StackPanel::new()?;
+    card.SetWidth(154.0)?;
+    card.SetSpacing(6.0)?;
 
-        let pass_box = mxc::PasswordBox::new()?;
-        pass_box.SetHeader(&text_content("Password")?)?;
-        acct_stack.Children()?.Append(&pass_box)?;
+    let image_border = mxc::Border::new()?;
+    image_border.SetWidth(154.0)?;
+    image_border.SetHeight(228.0)?;
+    image_border.SetCornerRadius(corner_radius(7.0))?;
+    image_border.SetBackground(&solid_brush(SURFACE_POSTER_FALLBACK)?)?;
 
-        let login_btn = mxc::Button::new()?;
-        login_btn.SetContent(&text_content("Sign in")?)?;
-        let store_login = Arc::clone(store);
-        let email_box_ref = email_box.clone();
-        let pass_box_ref = pass_box.clone();
-        let login_handler = mux::RoutedEventHandler::new(move |_s, _a| {
-            let email = email_box_ref.Text()?.to_string();
-            let password = pass_box_ref.Password()?.to_string();
-            if !email.is_empty() && !password.is_empty() {
-                store_login.dispatch(AppAction::Login { email, password });
-            }
-            Ok(())
-        });
-        login_btn.Click(&login_handler)?;
-        acct_stack.Children()?.Append(&login_btn)?;
+    let img = mxc::Image::new()?;
+    img.SetStretch(mxm::Stretch::UniformToFill)?;
+    if let Some(poster) = &item.poster {
+        if let Some(bitmap) = cached_bitmap(poster, 200) {
+            img.SetSource(&bitmap)?;
+        }
     }
-    acct_card.SetChild(&acct_stack)?;
-    panel.Children()?.Append(&acct_card)?;
+    image_border.SetChild(&img)?;
+    card.Children()?.Append(&image_border)?;
 
-    // Addons card
-    let addon_card = surface_card()?;
-    let addon_stack = mxc::StackPanel::new()?;
-    addon_stack.SetSpacing(10.0)?;
-    addon_stack.Children()?.Append(&section_title("Addons")?)?;
-    addon_stack.Children()?.Append(&muted_text(
-        "Install addons by manifest URL or open stremio:// links directly in StremioRS.",
-    )?)?;
+    let name = styled_text(&item.name, 13.0, TEXT_PRIMARY, Some(FONT_SEMIBOLD))?;
+    name.SetTextWrapping(mux::TextWrapping::WrapWholeWords)?;
+    name.SetMaxLines(2)?;
+    card.Children()?.Append(&name)?;
 
-    let addon_box = mxc::TextBox::new()?;
-    addon_box.SetHeader(&text_content("Addon manifest URL")?)?;
-    addon_box.SetPlaceholderText(&h("https://.../manifest.json"))?;
-    addon_stack.Children()?.Append(&addon_box)?;
+    let meta_text = match (&item.release_info, &item.imdb_rating) {
+        (Some(y), Some(r)) => format!("{y}  •  ★ {r}"),
+        (Some(y), None) => y.clone(),
+        (None, Some(r)) => format!("★ {r}"),
+        _ => String::new(),
+    };
+    let meta_line = styled_text(&meta_text, 11.0, TEXT_MUTED, None)?;
+    card.Children()?.Append(&meta_line)?;
 
-    let add_btn = mxc::Button::new()?;
-    add_btn.SetContent(&text_content("Install addon")?)?;
-    let store_add = Arc::clone(store);
-    let addon_box_ref = addon_box.clone();
-    let add_handler = mux::RoutedEventHandler::new(move |_s, _a| {
-        let url = addon_box_ref.Text()?.to_string();
-        if !url.trim().is_empty() {
-            store_add.dispatch(AppAction::AddAddon { manifest_url: url });
+    btn.SetContent(&card)?;
+
+    let store = Arc::clone(store);
+    let item_clone = item.clone();
+    let fallback = fallback_type.to_string();
+    let handler = mux::RoutedEventHandler::new(move |_sender, _args| {
+        match click_mode {
+            Some(PosterClickMode::Preview) => {
+                let mut preview = item_clone.clone();
+                if preview.r#type.is_none() {
+                    preview.r#type = Some(fallback.clone());
+                }
+                store.dispatch(AppAction::SelectDiscoverPreview { item: preview });
+            }
+            None => {
+                let item_type = item_clone
+                    .r#type
+                    .clone()
+                    .unwrap_or_else(|| fallback.clone());
+                store.dispatch(AppAction::OpenDetail {
+                    r#type: item_type,
+                    id: item_clone.id.clone(),
+                });
+            }
         }
         Ok(())
     });
-    add_btn.Click(&add_handler)?;
-    addon_stack.Children()?.Append(&add_btn)?;
+    btn.Click(&handler)?;
 
-    let list_header = styled_text(
-        &format!("Installed addons ({})", state.addons.len()),
-        14.0,
-        TEXT_SECONDARY,
-        Some(FONT_SEMIBOLD),
-    )?;
-    addon_stack.Children()?.Append(&list_header)?;
+    Ok(btn.cast()?)
+}
 
-    let can_remove = state.addons.len() > 1;
-    for addon in &state.addons {
-        let row = mxc::Grid::new()?;
-        let cols = row.ColumnDefinitions()?;
-        let info_col = mxc::ColumnDefinition::new()?;
-        info_col.SetWidth(mux::GridLength {
-            Value: 1.0,
-            GridUnitType: mux::GridUnitType::Star,
-        })?;
-        let action_col = mxc::ColumnDefinition::new()?;
-        action_col.SetWidth(mux::GridLength {
-            Value: 100.0,
-            GridUnitType: mux::GridUnitType::Pixel,
-        })?;
-        cols.Append(&info_col)?;
-        cols.Append(&action_col)?;
-
-        let meta_stack = mxc::StackPanel::new()?;
-        meta_stack.SetSpacing(2.0)?;
-        let name = styled_text(
-            &format!("{}  (v{})", addon.manifest.name, addon.manifest.version),
-            14.0,
-            TEXT_PRIMARY,
-            Some(FONT_SEMIBOLD),
-        )?;
-        meta_stack.Children()?.Append(&name)?;
-
-        let url = styled_text(&addon.manifest_url, 12.0, TEXT_MUTED, None)?;
-        meta_stack.Children()?.Append(&url)?;
-        mxc::Grid::SetColumn(&meta_stack, 0)?;
-        row.Children()?.Append(&meta_stack)?;
-
-        if can_remove {
-            let remove_btn = mxc::Button::new()?;
-            remove_btn.SetContent(&text_content("Remove")?)?;
-            remove_btn.SetHorizontalAlignment(mux::HorizontalAlignment::Right)?;
-            remove_btn.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
-            let store_rm = Arc::clone(store);
-            let addon_id = addon.manifest.id.clone();
-            let rm_handler = mux::RoutedEventHandler::new(move |_s, _a| {
-                store_rm.dispatch(AppAction::RemoveAddon {
-                    addon_id: addon_id.clone(),
-                });
-                Ok(())
-            });
-            remove_btn.Click(&rm_handler)?;
-            mxc::Grid::SetColumn(&remove_btn, 1)?;
-            row.Children()?.Append(&remove_btn)?;
-        }
-
-        addon_stack.Children()?.Append(&row)?;
-    }
-
-    addon_card.SetChild(&addon_stack)?;
-    panel.Children()?.Append(&addon_card)?;
-
-    scroll.SetContent(&panel)?;
-    Ok(scroll.cast()?)
+fn text_content(text: &str) -> Result<IInspectable> {
+    Ok(IInspectable::try_from(text)?)
 }
 
 fn styled_text(
@@ -1775,11 +2815,11 @@ fn styled_text(
 }
 
 fn page_title(text: &str) -> Result<mxc::TextBlock> {
-    styled_text(text, 28.0, TEXT_PRIMARY, Some(FONT_BOLD))
+    styled_text(text, 26.0, TEXT_PRIMARY, Some(FONT_BOLD))
 }
 
 fn section_title(text: &str) -> Result<mxc::TextBlock> {
-    styled_text(text, 19.0, TEXT_PRIMARY, Some(FONT_SEMIBOLD))
+    styled_text(text, 18.0, TEXT_PRIMARY, Some(FONT_SEMIBOLD))
 }
 
 fn muted_text(text: &str) -> Result<mxc::TextBlock> {
@@ -1808,6 +2848,39 @@ fn surface_card() -> Result<mxc::Border> {
     Ok(card)
 }
 
+fn accent_button(label: &str) -> Result<mxc::Button> {
+    let btn = mxc::Button::new()?;
+    btn.SetContent(&text_content(label)?)?;
+    btn.SetCornerRadius(corner_radius(18.0))?;
+    btn.SetPadding(mux::Thickness {
+        Left: 18.0,
+        Top: 8.0,
+        Right: 18.0,
+        Bottom: 8.0,
+    })?;
+    btn.SetBackground(&solid_brush(STREMIO_PURPLE)?)?;
+    btn.SetForeground(&solid_brush(TEXT_PRIMARY)?)?;
+    btn.SetBorderBrush(&solid_brush(BORDER_ACCENT)?)?;
+    Ok(btn)
+}
+
+fn icon_circle_button(symbol: mxc::Symbol) -> Result<mxc::Button> {
+    let btn = mxc::Button::new()?;
+    btn.SetWidth(34.0)?;
+    btn.SetHeight(34.0)?;
+    btn.SetPadding(mux::Thickness {
+        Left: 0.0,
+        Top: 0.0,
+        Right: 0.0,
+        Bottom: 0.0,
+    })?;
+    btn.SetCornerRadius(corner_radius(17.0))?;
+    btn.SetBackground(&solid_brush(SURFACE_CARD)?)?;
+    btn.SetBorderBrush(&solid_brush(BORDER_SUBTLE)?)?;
+    btn.SetContent(&mxc::SymbolIcon::CreateInstanceWithSymbol(symbol)?)?;
+    Ok(btn)
+}
+
 fn filter_chip(label: &str, active: bool) -> Result<mxc::Button> {
     let btn = mxc::Button::new()?;
     btn.SetContent(&text_content(label)?)?;
@@ -1819,7 +2892,7 @@ fn filter_chip(label: &str, active: bool) -> Result<mxc::Button> {
         Bottom: 6.0,
     })?;
     btn.SetBackground(&solid_brush(if active {
-        ACCENT_PILL
+        STREMIO_PURPLE_SOFT
     } else {
         SURFACE_CARD
     })?)?;
@@ -1829,6 +2902,14 @@ fn filter_chip(label: &str, active: bool) -> Result<mxc::Button> {
         BORDER_SUBTLE
     })?)?;
     Ok(btn)
+}
+
+fn capitalize(value: &str) -> String {
+    let mut chars = value.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
 }
 
 fn corner_radius(radius: f64) -> mux::CornerRadius {

@@ -4,7 +4,7 @@ A native **Windows 11** Stremio client built with **Rust**, **WinUI 3**, **Mica*
 
 ## Features
 
-- **Native Windows 11 Design**: WinUI 3 Fluent Dark UI with Windows 11 **Mica** & **Mica Alt** backdrops, `AppWindow` tall title bar, rounded corners, dark DWM chrome, responsive `NavigationView` shell with back navigation, `Segoe UI Variable` typography, and `stremio://` protocol activation.
+- **Default Stremio Layout, Built Native for Windows 11**: Slim 84px left icon rail (**Board**, **Discover**, **Library**, **Calendar**, **Addons**, **Settings**), centered `"Search or paste link"` bar, Discover 2-column grid + Meta Preview Sidebar, 2-column Detail + Streams view, and dedicated cinema Player — rendered with WinUI 3 Fluent Dark, Windows 11 **Mica** & **Mica Alt**, `AppWindow` tall title bar, `Segoe UI Variable`, and `stremio://` protocol activation.
 - **High-Efficiency Rust Engine**:
   - Concurrent `tokio::task::JoinSet` catalog, search, and stream fetching with HTTP connection pooling and in-memory TTL caching.
   - Smart differential UI updates (`content_rev`), persistent indeterminate top `ProgressBar`, bounded `BitmapImage` cache with `SetDecodePixelWidth` (~95% lower poster memory), and thin-LTO stripped release builds.
