@@ -1,0 +1,24 @@
+name: Feature Request
+description: Suggest a Windows 11 enhancement or Stremio feature for StremioRS
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or goal
+      description: What are you trying to do, and why would it improve StremioRS?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe how you envision this working natively on Windows 11.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives or references
+      description: Any links to Windows App SDK patterns, Stremio protocol specs, or screenshots.

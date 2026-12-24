@@ -1,0 +1,59 @@
+name: Bug Report
+description: Report a crash, playback issue, or UI bug in StremioRS
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue in **StremioRS**! Please make sure not to include personal Stremio credentials or `%LOCALAPPDATA%\StremioRS\state.json`.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear, concise description of the bug.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: How can we reproduce the issue?
+      placeholder: |
+        1. Open StremioRS
+        2. Navigate to ...
+        3. Click ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: StremioRS version or commit SHA
+      placeholder: "e.g., 0.1.0 / 45311f6 / MSIX CI run #..."
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows 11 build & display scaling
+      placeholder: "e.g., Windows 11 24H2 (26100), 150% DPI"
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected area
+      options:
+        - UI / Layout / Mica
+        - Video Playback / Audio
+        - Addons / Catalogs / Search
+        - Stremio Account / Library Sync
+        - MSIX Packaging / Installation
+        - Crash / Startup / Shutdown
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / Screenshots / Event Viewer details
+      description: Paste any relevant `RUST_LOG=info` output, Event Viewer error details, or drag-and-drop screenshots.

@@ -1,27 +1,60 @@
-# StremioRS
+<div align="center">
+  <img src="packaging/assets/AppIcon.png" alt="StremioRS Logo" width="112" height="112" />
+  <h1>StremioRS</h1>
+  <p><strong>A native Windows 11 Stremio client built with Rust, WinUI 3, Windows 11 Mica, and DirectX 12.</strong></p>
 
-A native **Windows 11** Stremio client built with **Rust**, **WinUI 3**, **Mica**, and **DirectX 12**.
+  <p>
+    <a href="https://github.com/Guusje439/StremioRS/actions/workflows/windows-installer.yml">
+      <img src="https://github.com/Guusje439/StremioRS/actions/workflows/windows-installer.yml/badge.svg" alt="Windows Installer CI" />
+    </a>
+    <a href="LICENSE">
+      <img src="https://img.shields.io/badge/license-MIT-7b5bf5.svg" alt="MIT License" />
+    </a>
+    <img src="https://img.shields.io/badge/platform-Windows%2011%20x64-0078d4.svg" alt="Windows 11 x64" />
+    <img src="https://img.shields.io/badge/rust-1.88.0-dea584.svg" alt="Rust 1.88.0" />
+  </p>
+</div>
 
-## Features
+---
 
-- **Default Stremio Layout, Built Native for Windows 11**: Slim 84px left icon rail (**Board**, **Discover**, **Library**, **Calendar**, **Addons**, **Settings**), centered `"Search or paste link"` bar, Discover 2-column grid + Meta Preview Sidebar, 2-column Detail + Streams view, and dedicated cinema Player — rendered with WinUI 3 Fluent Dark, Windows 11 **Mica** & **Mica Alt**, `AppWindow` tall title bar, `Segoe UI Variable`, and `stremio://` protocol activation.
+## Highlights
+
+- **Windows 11 Native UI & Mica**: Built directly on **WinUI 3** (`Windows App SDK 1.8`) with live-switchable **Mica** & **Mica Alt**, extended tall title bar, `Segoe UI Variable` typography, Per-Monitor V2 DPI awareness, borderless Fluent surfaces, and unplated high-DPI taskbar icons (`resources.pri`).
+- **Familiar Stremio Layout**: Slim left icon rail (**Board**, **Discover**, **Library**, **Calendar**, **Addons**, **Settings**), centered `"Search or paste link"` bar (also installs `stremio://` & `manifest.json` addon links), Continue Watching cards, Discover 2-column grid + Meta Preview Sidebar, and 2-column Detail + Streams view.
+- **Windows 11 Media Player–Inspired Cinema Player**:
+  - Hardware-accelerated embedded playback powered by triple-buffered **DirectX 12** (`DXGI_SWAP_EFFECT_FLIP_DISCARD`) + zero-copy `D3D11On12` **Windows Media Foundation** frame delivery.
+  - Full-width docked transport deck with live seek slider, elapsed/duration timestamps, `40×40` Now Playing artwork card, `-10s` / Play-Pause / `+30s`, Mute + Volume slider, external player launch, Fullscreen (plus double-click to toggle), and **Windows 11 System Media Transport Controls (SMTC)** flyout integration.
 - **High-Efficiency Rust Engine**:
   - Concurrent `tokio::task::JoinSet` catalog, search, and stream fetching with HTTP connection pooling and in-memory TTL caching.
-  - Smart differential UI updates (`content_rev`), persistent indeterminate top `ProgressBar`, bounded `BitmapImage` cache with `SetDecodePixelWidth` (~95% lower poster memory), and thin-LTO stripped release builds.
-- **Native Windows 11 DirectX 12 GPU Playback**:
-  - Embedded hardware-accelerated **DirectX 12 (`ID3D12Device` + `ID3D12CommandQueue` + `IDXGISwapChain3` + `ID3D12Fence`)** video presentation via zero-copy `D3D11On12` wrapped backbuffers for **Windows Media Foundation** frame delivery into `SwapChainPanel`, with **Windows 11 System Media Transport Controls (SMTC)** flyout integration, native fullscreen, local Stremio streaming server support, and external player fallback.
-- **Automated Windows MSIX Packaging**: Built and packaged on GitHub Actions via `.github/workflows/windows-installer.yml` and `packaging/build-msix.ps1`.
+  - Differential UI rendering (`content_rev`), bounded `BitmapImage` decoding cache (`SetDecodePixelWidth`), local JSON state persistence (`%LOCALAPPDATA%\StremioRS\state.json`), Stremio account & library sync, and thin-LTO stripped release builds.
+- **Accessible & Keyboard-First**: Full UI Automation (`AutomationProperties`), hover tooltips (`ToolTipService`), and scoped WinUI 3 `KeyboardAccelerator` shortcuts.
 
-## Workspace Layout
+---
 
-- `crates/core` (`stremio-core-rs`) — Async Tokio/Reqwest Stremio API client, addon transport, local JSON persistence, and unidirectional `AppStore`.
-- `crates/app` (`stremio-winui`) — Native Windows 11 WinUI 3 + Mica + DirectX 12 desktop application.
-- `packaging/` — MSIX `AppxManifest.xml`, store assets, and PowerShell packaging/signing script.
-- `HANDOFF.md` — Full architecture, GitHub CI/CD details, and development roadmap.
+## Keyboard Shortcuts
 
-## Building on Windows
+| Scope | Shortcut | Action |
+| --- | --- | --- |
+| Global | `Alt + Left` | Navigate Back |
+| Player | `Space` | Play / Pause |
+| Player | `Left` / `Right` | Seek `-10s` / `+30s` |
+| Player | `M` | Mute / Unmute |
+| Player | `F` or Double-click video | Toggle Fullscreen |
+| Player | `Esc` | Exit Fullscreen, or close Player |
 
-Requirements: Windows 11, Rust `1.88.0` (`x86_64-pc-windows-msvc`), Windows 10/11 SDK, and Windows App Runtime 1.8.
+---
+
+## Installation (Windows 11 x64)
+
+### Option 1: Prebuilt MSIX from GitHub Actions / Releases
+1. Install [Windows App Runtime 1.8](https://learn.microsoft.com/en-us/windows/apps/windows-app-sdk/downloads) if not already installed.
+2. Download the latest `StremioRS-*-x64.msix` (and `StremioRS-Test-Certificate.cer` for CI test builds) from [GitHub Actions](https://github.com/Guusje439/StremioRS/actions/workflows/windows-installer.yml) or [Releases](https://github.com/Guusje439/StremioRS/releases).
+3. For self-signed test builds, install `StremioRS-Test-Certificate.cer` into **Local Machine → Trusted Root Certification Authorities** (or **Trusted People**).
+4. Double-click the `.msix` package (or run `Add-AppxPackage .\StremioRS-0.1.0.0-x64.msix`).
+
+### Option 2: Build from Source
+
+Requirements: **Windows 11 (x64)**, **Rust `1.88.0`** (`x86_64-pc-windows-msvc`), **Windows 10/11 SDK**, and **Windows App Runtime 1.8**.
 
 ```powershell
 cargo fmt --all -- --check
@@ -29,3 +62,33 @@ cargo test -p stremio-core-rs
 cargo build -p stremio-winui --target x86_64-pc-windows-msvc --release
 ./packaging/build-msix.ps1 -TargetTriple x86_64-pc-windows-msvc -OutputDirectory artifacts
 ```
+
+---
+
+## Workspace Architecture
+
+```text
+StremioRS/
+├── crates/
+│   ├── core/               # stremio-core-rs: Tokio/Reqwest Stremio API, addons, TTL cache, persistence, AppStore
+│   └── app/                # stremio-winui: WinUI 3 + Mica + DirectX 12 + Media Foundation + SMTC desktop app
+├── packaging/
+│   ├── AppxManifest.xml    # Windows 11 MSIX manifest + stremio:// protocol registration
+│   ├── build-msix.ps1      # Staging, makepri.exe (resources.pri), makeappx.exe, signtool.exe
+│   └── assets/             # Fluent StremioRS icons (base, scale-200, altform-unplated, AppIcon.ico)
+└── .github/                # CI, x64 MSIX installer, tagged Releases, Dependabot, issue & PR templates
+```
+
+---
+
+## Documentation
+
+- [`AGENTS.md`](AGENTS.md) — Engineering guide, WinUI 3 / DirectX 12 invariants, and contributor checklist (for both human and AI contributors).
+- [`HANDOFF.md`](HANDOFF.md) — Deep architectural overview and roadmap.
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) — How to build, test, and submit pull requests.
+- [`CHANGELOG.md`](CHANGELOG.md) — Version history and notable changes.
+- [`SECURITY.md`](SECURITY.md) — Security reporting policy.
+
+## License
+
+Licensed under the [MIT License](LICENSE).

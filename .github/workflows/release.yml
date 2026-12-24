@@ -1,0 +1,99 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  GIT_DEFAULT_HASH: sha256
+
+jobs:
+  release:
+    name: Build, Sign & Publish Windows x64 MSIX
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install Rust 1.88.0
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.88.0
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-msix
+
+      - name: Verify formatting and tests
+        shell: pwsh
+        run: |
+          cargo fmt --all -- --check
+          cargo test -p stremio-core-rs --target x86_64-pc-windows-msvc
+
+      - name: Build release executable
+        shell: pwsh
+        run: cargo build -p stremio-winui --target x86_64-pc-windows-msvc --release
+
+      - name: Package and sign MSIX
+        shell: pwsh
+        env:
+          MSIX_PFX_BASE64: ${{ secrets.MSIX_PFX_BASE64 }}
+          MSIX_PFX_PASSWORD: ${{ secrets.MSIX_PFX_PASSWORD }}
+        run: |
+          $tag = if ("${{ inputs.tag }}") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $cleanVer = ($tag -replace '^v', '')
+          $msixVer = if ($cleanVer -match '^\d+\.\d+\.\d+$') { "$cleanVer.0" } else { "" }
+          $parameters = @{
+            TargetTriple = 'x86_64-pc-windows-msvc'
+            OutputDirectory = 'artifacts'
+          }
+          if ($msixVer) {
+            $parameters.Version = $msixVer
+          }
+          $temporaryPfx = $null
+          try {
+            if ($env:MSIX_PFX_BASE64) {
+              $temporaryPfx = [System.IO.Path]::GetTempFileName()
+              $bytes = [Convert]::FromBase64String($env:MSIX_PFX_BASE64)
+              [System.IO.File]::WriteAllBytes($temporaryPfx, $bytes)
+              $parameters.PfxPath = $temporaryPfx
+              $parameters.PfxPassword = $env:MSIX_PFX_PASSWORD
+            }
+            & ./packaging/build-msix.ps1 @parameters
+          }
+          finally {
+            if ($temporaryPfx -and (Test-Path $temporaryPfx)) {
+              Remove-Item -Force $temporaryPfx
+            }
+          }
+          Get-ChildItem -Path artifacts -Include *.msix,*.cer -Recurse |
+            ForEach-Object {
+              $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+              "$hash  $($_.Name)"
+            } | Set-Content -Encoding UTF8 artifacts/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = if ("${{ inputs.tag }}") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $files = Get-ChildItem -Path artifacts -File | Where-Object { $_.Extension -in @('.msix', '.cer', '.txt') }
+          gh release create $tag @($files.FullName) `
+            --title "StremioRS $tag" `
+            --generate-notes
