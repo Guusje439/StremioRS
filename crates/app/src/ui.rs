@@ -3692,12 +3692,9 @@ fn build_codec_status_row(
     name_line.SetOrientation(mxc::Orientation::Horizontal)?;
     name_line.SetSpacing(8.0)?;
     name_line.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
-    name_line.Children()?.Append(&styled_text(
-        name,
-        14.0,
-        TEXT_PRIMARY,
-        Some(FONT_SEMIBOLD),
-    )?)?;
+    name_line
+        .Children()?
+        .Append(&styled_text(name, 14.0, TEXT_PRIMARY, Some(FONT_SEMIBOLD))?)?;
     let (badge_label, badge_bg, badge_fg) = if installed {
         ("✓ Installed", STATUS_OK_BG, TEXT_PRIMARY)
     } else if required {
