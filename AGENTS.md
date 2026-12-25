@@ -112,10 +112,52 @@ Violating any of the rules below causes subtle build failures, UI bugs, or shutd
 
 ---
 
-## 5. Verification Checklist Before Pushing
+## 5. Mandatory Full-Functionality Testing Policy
 
-1. `cargo fmt --all -- --check` passes (remember `rustfmt` sorts imports `snake_case`, then `CamelCase`, then `SCREAMING_SNAKE_CASE`, and wraps code lines at 100 chars).
-2. `cargo test -p stremio-core-rs` passes.
-3. No unused imports, dead constants, or `RefCell` borrow hazards in `crates/app/src/`.
-4. `libmpv-2.dll` sits next to the release `.exe` for local runs (CI bundles it automatically; `build-msix.ps1` includes it in the MSIX when present).
-5. Visually verify UI changes on Windows 11 — including fullscreen overlay controls and window dragging during playback — and check the Windows Application Event Log for zero crash events on window close.
+**Every time ANY change is made to StremioRS** (code, UI, playback, state logic, configuration, packaging, or documentation), **every functionality of StremioRS MUST be tested end-to-end** before pushing or considering the work finished. Do not skip checks or test only a single screen.
+
+### A. Build, Format & Static Checks (Required Before Every Push)
+1. `cargo fmt --all -- --check` passes (`rustfmt` import order: `snake_case`, then `CamelCase`, then `SCREAMING_SNAKE_CASE`, 100-char line width).
+2. `cargo test -p stremio-core-rs --target x86_64-pc-windows-msvc` passes with zero failures.
+3. `cargo check --workspace --target x86_64-pc-windows-msvc` compiles cleanly with no unused imports or warnings in edited modules.
+4. No `RefCell` borrow hazards in `crates/app/src/`, and all COM / thread-local handles are released on shutdown.
+5. `libmpv-2.dll` sits next to `stremio-winui.exe` for local runs (CI bundles it automatically; `build-msix.ps1` includes it in the MSIX when present).
+
+### B. Full Live End-to-End Feature Test Suite (Required After Every Build)
+Deploy the built executable + `Microsoft.WindowsAppRuntime.Bootstrap.dll` + `libmpv-2.dll` + `Assets\` to the local test folder (`%LOCALAPPDATA%\StremioRS\Test\`), launch the live Windows 11 app, **test and visually inspect screenshots (`read_file`)** of every functional area:
+
+1. **Shell, Chrome & Navigation**:
+   - App logo button returns to `Board`; Back button (`Alt+Left`) navigates backward cleanly.
+   - Centered `Search or paste link` box accepts queries and navigates to `Search` results.
+   - Top bar Account button opens `Settings`; window title-bar drag & Min/Max/Close buttons work cleanly.
+   - Left rail switches cleanly across `Board`, `Discover`, `Library`, `Calendar`, `Addons`, and `Settings`.
+2. **Board & Search**:
+   - `Continue Watching` landscape cards show progress indicators and open Detail.
+   - Catalog carousels load, scroll horizontally with proper 20px bottom scrollbar clearance, and `See All >` jumps into Discover.
+   - `Search` returns categorized movie/series results across installed addons.
+3. **Discover & Preview Sidebar**:
+   - Type chips (`Movies`, `Series`, `Channels`), Catalog filter chips, and Genre filter chips update results (without scrollbar overlap).
+   - Selecting a poster updates the right-hand Live Meta Preview Sidebar and `Show Details & Streams` opens `Detail`.
+4. **Detail Page & Account Sync**:
+   - Displays hero backdrop, metadata, genres, description, `▶ Watch Now` / `▶ Resume (...)`.
+   - Library & Watch actions work: `+ Add to Library` / `✓ In Library`, `Mark Watched` / `✓ Watched`, `Reset Progress`, and `Trailer` link.
+   - Series episodes: switching Season chips & picking Episodes refreshes episode metadata and streams.
+   - Streams side panel: lists addon streams, `Reload` refreshes streams, selecting a stream starts playback (or launches external URI when non-embeddable).
+5. **Library, Calendar & Addons**:
+   - `Library`: filter chips (`All`, `Movies`, `Series`, `Channels`), `Sync Stremio`, and opening saved titles work.
+   - `Calendar`: shows tracked series from Library with `Open Episodes`.
+   - `Addons`: lists installed addons, supports adding/installing an addon (`manifest.json` / `stremio://`) and uninstalling (while keeping at least 1 addon).
+6. **Settings & Customization**:
+   - `General • Stremio Account`: signed-in profile card (avatar/initials, stats tiles, `Sync Account Now`, `Manage on stremio.com`, `Sign out`) or login/register form works cleanly.
+   - `Windows 11 Media Codecs`: informational probe card displays installed/missing status (`HEVC`, `AC-3/E-AC-3`, `AV1`) + `Re-check Installed Codecs`.
+   - `Interface • Windows 11 Native Mica`: toggling `Mica Base` / `Mica Alt` and `Theme` (`System`, `Light`, `Dark`) updates live backdrop, surfaces, and Windows accent colors across pages.
+   - `Player • Streaming server URL`: saving a streaming server URL persists across updates.
+7. **Video Player, Tracks, Subtitles & Fullscreen Overlay**:
+   - `libmpv` renders hardware-accelerated video smoothly inside the stage (`%LOCALAPPDATA%\StremioRS\playback-diagnostics.txt` confirms active `hwdec-current` != `no`) with working WASAPI audio.
+   - Transport & UI: Play/Pause (`Space` / button), Skip `-10s` (`Left`), Skip `+30s` (`Right`), timeline Seek slider drag (no raw-seconds tooltip), Mute/Unmute (`M`), and Volume slider work cleanly.
+   - **Audio Language** (`MenuFlyout`): lists tracks with language/codec and switches tracks live.
+   - **Subtitles (`CC`)** (`MenuFlyout`): supports `Off`, embedded subtitle tracks, and online OpenSubtitles tracks rendered via `libass`.
+   - **Windowed drag + Fullscreen**: dragging the player top bar moves the window; toggling Fullscreen (`F`, player button, or double-tap) hides chrome and activates the D2D translucent fullscreen overlay controls + center Play/Pause flash; exiting Fullscreen (`Esc` or overlay button) cleanly restores window chrome and dragging; pressing `Esc` in windowed player closes back to Detail (with no floating `"Esc"` badge).
+8. **Clean Exit & Zero Crash Verification**:
+   - Closing the window persists progress & window bounds cleanly and exits completely.
+   - Check the Windows Application Event Log (`Level = 2` around test timestamp) and verify **zero** crash events (`0xC0000005` / `combase.dll` / `.exe` faults).
