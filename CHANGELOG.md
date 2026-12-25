@@ -7,25 +7,34 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- **libmpv playback engine** (`mpv.rs`, `player.rs`): bundled `libmpv-2.dll` loaded dynamically next to the exe, `vo=gpu-next` + `gpu-api=d3d11` with `hwdec=auto` hardware decoding (verified `d3d11va` on NVIDIA GPUs) and `ao=wasapi` audio. Bundled ffmpeg decodes HEVC, AV1, Dolby TrueHD/Atmos, DTS, AAC, Opus, and FLAC **without any MS Store codec extensions**.
+- **Translucent fullscreen overlay controls** (`overlay.rs`): Windows Media Player–style layered control bar (smoked-glass gradient, accent seek bar with click/drag seeking, timestamps, `-10s` / Play-Pause / `+30s` / Mute / Exit-Fullscreen glyph buttons with hover feedback) plus a center play/pause flash. Fades in on input, stays up while paused, fades out after 3 s of idle playback.
+- **System theme adaptation** (`theme.rs`): `System` / `Light` / `Dark` theme preference (Settings → Interface), live accent color, `UISettings` color-change handling, and Mica/DWM theme sync.
+- **Audio & subtitle track pickers**: native WinUI 3 `MenuFlyout` selectors for audio language and subtitle tracks, Stremio subtitle addon support, and external subtitle loading; subtitles render natively inside libmpv via libass.
 - Custom **StremioRS** Fluent logo (`AppIcon.png`, multi-size `AppIcon.ico`, `scale-200`, and `targetsize-*_altform-unplated` MSIX taskbar assets) indexed into `resources.pri` via `makepri.exe`.
-- Windows 11 Media Player–inspired cinema player with docked bottom transport deck (full-width seek slider, elapsed/duration timestamps, `40×40` Now Playing poster mini-card, `-10s` / circular Play-Pause / `+30s`, Mute + Volume slider, external launch, Fullscreen, double-click fullscreen, and SMTC media flyout integration).
 - Full WinUI 3 accessibility (`AutomationProperties::SetName`), hover tooltips (`ToolTipService::SetToolTip`), and keyboard accelerators (`Space`, `Left`, `Right`, `M`, `F`, `Escape`, `Alt+Left`).
 - Embedded `PerMonitorV2` DPI awareness and `long_path_aware` in the Win32 application manifest (`crates/app/build.rs`) plus runtime `SetProcessDpiAwarenessContext`.
-- `SwapChainPanel::CompositionScaleChanged` DPI handling, `MediaPlayer::MediaFailed` logging, and centered 16:9 playback inside a pure `#000000` cinema canvas.
+- Playback diagnostics snapshot (`%LOCALAPPDATA%\StremioRS\playback-diagnostics.txt`) recording the active video/audio pipeline and `hwdec-current` hardware decoder for verification.
 - Complete GitHub project scaffolding (`AGENTS.md`, `LICENSE`, `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, issue/PR templates, Dependabot, PR CI, and tagged Release workflow).
 
 ### Changed
-- Upgraded embedded hardware video presentation to triple-buffered `DXGI_SWAP_EFFECT_FLIP_DISCARD` with non-blocking `Present(0, 0)`, pre-allocated `D3D11On12` wrapped backbuffers (`PRESENT -> PRESENT`), and low-overhead per-second progress polling for smooth playback.
+- Replaced the Windows Media Foundation + DirectX 12 player with **libmpv**: WMF could not decode the target streams (Dolby TrueHD audio, 10-bit HDR HEVC) and its frame-server mode broke audio rendering entirely.
+- Windows 11 Media Player–inspired player page: single title bar (player top bar becomes the drag region), borderless transport controls, and a pure `#000000` cinema stage.
+- Fullscreen now uses the `AppWindow` FullScreen presenter with paired `ExtendsContentIntoTitleBar` toggling; in fullscreen the XAML chrome rows stay collapsed so video is full-bleed and the translucent overlay provides all controls.
 - Bound `Window::SetTitleBar` directly to the top bar container so `Search or paste link` and title bar buttons stay clickable while empty areas drag and snap cleanly.
 - Replaced outlined controls and concentric borders with borderless Windows 11 Fluent buttons, poster cards, and rail accents.
 - Removed the top-bar Fullscreen button so Fullscreen stays exclusively in the video player.
 - Added `20px` bottom clearance to all horizontal scroll rows (`Continue Watching`, catalog carousels, Discover genres, Detail seasons) so scrollbars never overlap posters or filter chips.
+- CI (`windows-installer.yml`, `release.yml`) now downloads and bundles `libmpv-2.dll` from the latest `shinchiro/mpv-winbuild-cmake` `mpv-dev-x86_64` release; `build-msix.ps1` includes it in the MSIX when present.
 
 ### Fixed
+- Fullscreen video surface kept stale windowed bounds (black borders on all sides) because the mpv host HWND was only re-synced on XAML `SizeChanged`; added a 250 ms tick safety-net re-sync plus direct client-area pinning in fullscreen.
+- Custom title bar survived the FullScreen presenter as a frame-colored strip across the top; `ExtendsContentIntoTitleBar` is now disabled on fullscreen entry and restored on exit.
 - Startup race condition where early concurrent `Bootstrap` updates could be missed before `store.subscribe(...)`.
-- `combase.dll` (`0xC0000005`) shutdown crash by explicitly releasing thread-local WinUI/WinRT COM handles before `Application::Start` / `MddBootstrapShutdown` teardown.
+- `combase.dll` (`0xC0000005`) shutdown crash by explicitly releasing thread-local WinUI/WinRT COM handles (including overlay Direct2D/WIC resources) before `Application::Start` / `MddBootstrapShutdown` teardown.
 - `RefCell` re-entrancy panic when programmatically syncing the seek slider (`SYNCING_SEEK` atomic guard).
 - Packaged MSIX bootstrap crash by skipping unpackaged `MddBootstrapInitialize2` when `GetCurrentPackageFullName` detects MSIX identity.
+- Silent audio with WMF frame-server mode (`SetIsVideoFrameServerEnabled`) — root cause of the original no-audio bug; the libmpv backend eliminates the entire class of WMF codec/renderer issues.
 
 ## [0.1.0] - 2026-12-23
 
