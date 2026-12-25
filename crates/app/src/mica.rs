@@ -282,6 +282,12 @@ pub fn toggle_fullscreen(app_window: &AppWindow) -> bool {
                 }
             }
         }
+        // A custom title bar (ExtendsContentIntoTitleBar) survives the FullScreen
+        // presenter as a frame-colored strip across the top of the screen. Disable
+        // content extension first so the presenter produces a truly borderless window.
+        if let Ok(title_bar) = app_window.TitleBar() {
+            let _ = title_bar.SetExtendsContentIntoTitleBar(false);
+        }
         let _ = app_window.SetPresenterByKind(AppWindowPresenterKind::FullScreen);
         true
     }
@@ -289,6 +295,11 @@ pub fn toggle_fullscreen(app_window: &AppWindow) -> bool {
 
 fn exit_fullscreen_inner(app_window: &AppWindow) {
     let _ = app_window.SetPresenterByKind(AppWindowPresenterKind::Default);
+    // Re-enable custom title bar content extension for windowed mode; the page
+    // re-render re-applies the XAML drag region via Window::SetTitleBar.
+    if let Ok(title_bar) = app_window.TitleBar() {
+        let _ = title_bar.SetExtendsContentIntoTitleBar(true);
+    }
     // Restore saved window geometry — SetPresenterByKind(Default) alone may not
     // restore the exact pre-fullscreen size/position with a custom title bar.
     if let Ok(saved) = SAVED_BOUNDS.lock() {

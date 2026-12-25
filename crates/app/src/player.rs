@@ -211,6 +211,16 @@ pub fn set_video_bounds(x: f64, y: f64, w: f64, h: f64) {
     });
 }
 
+/// Pins the libmpv host HWND to the main window's full client area (physical
+/// pixels); used for fullscreen playback with hidden chrome.
+pub fn fill_client_area() {
+    NATIVE_PLAYER.with(|slot| {
+        if let Some(player) = slot.borrow().as_ref() {
+            player.fill_client_area();
+        }
+    });
+}
+
 pub fn toggle_play_pause() -> bool {
     NATIVE_PLAYER.with(|slot| {
         let guard = slot.borrow();

@@ -153,6 +153,7 @@ struct UiHandles {
 
 struct PlayerUiHandles {
     root_grid: mxc::Grid,
+    video_stage: mxc::Grid,
     seek_slider: mxc::Slider,
     elapsed_tb: mxc::TextBlock,
     duration_tb: mxc::TextBlock,
@@ -3234,6 +3235,7 @@ fn build_player_page(
     PLAYER_UI.with(|slot| {
         *slot.borrow_mut() = Some(PlayerUiHandles {
             root_grid: root.clone(),
+            video_stage: video_stage.clone(),
             seek_slider,
             elapsed_tb,
             duration_tb,
@@ -3322,6 +3324,18 @@ fn tick_player_ui() {
         let Some(ui) = guard.as_mut() else {
             return;
         };
+
+        // Safety-net re-sync of the libmpv host HWND. The FullScreen presenter
+        // transition can leave the surface at stale bounds because the stage's
+        // SizeChanged does not fire when its DIP size is unchanged; re-syncing
+        // every tick converges within 250 ms of any layout change. With chrome
+        // hidden in fullscreen, pin straight to the client area so the result
+        // never depends on XAML layout state.
+        if IS_FULLSCREEN.load(Ordering::SeqCst) && !ui.controls_visible {
+            player::fill_client_area();
+        } else {
+            sync_mpv_bounds(&ui.video_stage);
+        }
 
         let Some((pos, dur, is_playing)) = progress else {
             return;

@@ -2,16 +2,16 @@ use std::ffi::{c_char, c_double, c_int, c_void, CStr, CString};
 use std::path::PathBuf;
 use std::sync::Once;
 use windows::core::{Error, PCWSTR};
-use windows::Win32::Foundation::{E_FAIL, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{E_FAIL, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetStockObject, BLACK_BRUSH, HBRUSH};
 use windows::Win32::System::LibraryLoader::{
     FreeLibrary, GetModuleHandleW, GetProcAddress, LoadLibraryW,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SetWindowPos, CS_HREDRAW,
-    CS_VREDRAW, HTTRANSPARENT, HWND_TOP, SWP_NOACTIVATE, SWP_SHOWWINDOW, WINDOW_EX_STYLE,
-    WM_NCHITTEST, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, RegisterClassW, SetWindowPos,
+    CS_HREDRAW, CS_VREDRAW, HTTRANSPARENT, HWND_TOP, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    WINDOW_EX_STYLE, WM_NCHITTEST, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_VISIBLE,
 };
 
 const MPV_FORMAT_STRING: c_int = 1;
@@ -185,6 +185,9 @@ pub struct MpvPlayer {
     parent_hwnd: HWND,
     host_hwnd: HWND,
     muted: bool,
+    // Last physical-pixel rect applied to the host HWND; lets the 250 ms UI
+    // tick re-sync bounds cheaply (SetWindowPos is skipped when unchanged).
+    last_bounds: std::cell::Cell<(i32, i32, i32, i32)>,
 }
 
 // SAFETY: libmpv contexts are thread-safe for property/command calls from any thread.
@@ -291,6 +294,7 @@ impl MpvPlayer {
                 parent_hwnd,
                 host_hwnd,
                 muted: false,
+                last_bounds: std::cell::Cell::new((-1, -1, -1, -1)),
             };
             player.load_url(url);
             tracing::info!("Started libmpv (WASAPI + GPU hardware) playback: {title}");
@@ -320,13 +324,39 @@ impl MpvPlayer {
             let py = (y * scale).round() as i32;
             let pw = (w * scale).round() as i32;
             let ph = (h * scale).round() as i32;
+            self.apply_bounds(px, py, pw.max(1), ph.max(1));
+        }
+    }
+
+    /// Pins the host HWND to the parent window's entire client area (physical
+    /// pixels). Used in fullscreen with hidden chrome, where the result must not
+    /// depend on XAML layout state after a presenter transition.
+    pub fn fill_client_area(&self) {
+        unsafe {
+            let mut rect = RECT::default();
+            if GetClientRect(self.parent_hwnd, &mut rect).as_bool() {
+                let w = rect.right - rect.left;
+                let h = rect.bottom - rect.top;
+                if w > 1 && h > 1 {
+                    self.apply_bounds(0, 0, w, h);
+                }
+            }
+        }
+    }
+
+    fn apply_bounds(&self, px: i32, py: i32, pw: i32, ph: i32) {
+        if self.last_bounds.get() == (px, py, pw, ph) {
+            return;
+        }
+        self.last_bounds.set((px, py, pw, ph));
+        unsafe {
             let _ = SetWindowPos(
                 self.host_hwnd,
                 HWND_TOP,
                 px,
                 py,
-                pw.max(1),
-                ph.max(1),
+                pw,
+                ph,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
         }
