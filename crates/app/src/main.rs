@@ -2,6 +2,7 @@
 
 mod mica;
 mod mpv;
+mod overlay;
 mod player;
 mod theme;
 mod ui;

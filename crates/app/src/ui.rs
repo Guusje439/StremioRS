@@ -1,7 +1,8 @@
 use crate::mica::{
     configure_app_window, current_window_size, exit_fullscreen_if_active, open_uri,
-    toggle_fullscreen, BackdropController, MicaStyle,
+    toggle_fullscreen, window_hwnd, BackdropController, MicaStyle,
 };
+use crate::overlay;
 use crate::player;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -152,13 +153,12 @@ struct UiHandles {
 }
 
 struct PlayerUiHandles {
-    root_grid: mxc::Grid,
     video_stage: mxc::Grid,
     seek_slider: mxc::Slider,
     elapsed_tb: mxc::TextBlock,
     duration_tb: mxc::TextBlock,
     play_pause_btn: mxc::Button,
-    controls_visible: bool,
+    was_fullscreen: bool,
     last_input: Instant,
     last_playing: Option<bool>,
     last_elapsed_sec: u64,
@@ -215,6 +215,7 @@ pub fn shutdown_ui() {
     flush_playback_progress();
     PLAYER_UI.with(|slot| *slot.borrow_mut() = None);
     player::shutdown();
+    overlay::shutdown();
     IMAGE_CACHE.with(|cache| cache.borrow_mut().clear());
     UI.with(|ui| {
         if let Some(mut handles) = ui.borrow_mut().take() {
@@ -1037,6 +1038,7 @@ fn render_state(state: AppState) -> Result<()> {
             flush_playback_progress();
             PLAYER_UI.with(|slot| *slot.borrow_mut() = None);
             player::shutdown();
+            overlay::hide_all();
         }
 
         // Hide left icon rail during immersive cinema playback or fullscreen.
@@ -2782,6 +2784,7 @@ fn build_player_page(
         flush_playback_progress();
         PLAYER_UI.with(|slot| *slot.borrow_mut() = None);
         player::shutdown();
+        overlay::hide_all();
         store_close.dispatch(AppAction::ClosePlayer);
         Ok(())
     });
@@ -2813,15 +2816,13 @@ fn build_player_page(
     let _ = top_bar.Loaded(&top_bar_loaded);
 
     // Windows Media Player behavior: moving the mouse anywhere on the player page
-    // reveals auto-hidden chrome and resets the idle timer.
+    // resets the idle timer; in fullscreen this reveals the translucent overlay
+    // bar on the next UI tick.
     let pointer_handler = PointerEventHandler::new(move |_s, _a| {
         PLAYER_UI.with(|slot| {
             let mut guard = slot.borrow_mut();
             if let Some(ui) = guard.as_mut() {
                 ui.last_input = Instant::now();
-                if IS_FULLSCREEN.load(Ordering::SeqCst) && !ui.controls_visible {
-                    set_player_chrome(ui, true);
-                }
             }
         });
         Ok(())
@@ -3213,6 +3214,7 @@ fn build_player_page(
                 flush_playback_progress();
                 PLAYER_UI.with(|slot| *slot.borrow_mut() = None);
                 player::shutdown();
+                overlay::hide_all();
                 store_esc.dispatch(AppAction::ClosePlayer);
             }
             if let Some(args) = args {
@@ -3232,15 +3234,17 @@ fn build_player_page(
     let poller_alive = Arc::new(AtomicBool::new(true));
     let alive_flag = Arc::clone(&poller_alive);
     let initial_synced = resume_seconds.unwrap_or(0.0).floor() as u64;
+    overlay::set_exit_fullscreen_handler(exit_fullscreen_from_overlay);
     PLAYER_UI.with(|slot| {
         *slot.borrow_mut() = Some(PlayerUiHandles {
-            root_grid: root.clone(),
             video_stage: video_stage.clone(),
             seek_slider,
             elapsed_tb,
             duration_tb,
             play_pause_btn,
-            controls_visible: !is_fs,
+            // Deliberately inverted: the first tick after any page build performs
+            // the correct overlay transition (enter/exit fullscreen).
+            was_fullscreen: !is_fs,
             last_input: Instant::now(),
             last_playing: Some(true),
             last_elapsed_sec: u64::MAX,
@@ -3296,23 +3300,18 @@ fn sync_mpv_bounds(stage: &mxc::Grid) {
     });
 }
 
-/// Collapses or restores the player top bar and control deck rows. Row changes resize
-/// the video stage, whose SizeChanged handler re-syncs the libmpv host HWND.
-fn set_player_chrome(ui: &mut PlayerUiHandles, visible: bool) {
-    if ui.controls_visible == visible {
-        return;
-    }
-    ui.controls_visible = visible;
-    let (h0, h2) = if visible { (54.0, 112.0) } else { (0.0, 0.0) };
-    if let Ok(rows) = ui.root_grid.RowDefinitions() {
-        for (idx, height) in [(0u32, h0), (2u32, h2)] {
-            if let Ok(row) = rows.GetAt(idx) {
-                let _ = row.SetHeight(mux::GridLength {
-                    Value: height,
-                    GridUnitType: mux::GridUnitType::Pixel,
-                });
-            }
-        }
+/// Exit-fullscreen callback for the overlay bar's fullscreen button.
+fn exit_fullscreen_from_overlay() {
+    let exited = UI.with(|ui| {
+        ui.borrow()
+            .as_ref()
+            .and_then(|h| h.app_window.as_ref())
+            .map(exit_fullscreen_if_active)
+            .unwrap_or(false)
+    });
+    if exited {
+        IS_FULLSCREEN.store(false, Ordering::SeqCst);
+        force_rerender_current_page();
     }
 }
 
@@ -3325,16 +3324,33 @@ fn tick_player_ui() {
             return;
         };
 
+        let is_fs = IS_FULLSCREEN.load(Ordering::SeqCst);
         // Safety-net re-sync of the libmpv host HWND. The FullScreen presenter
         // transition can leave the surface at stale bounds because the stage's
         // SizeChanged does not fire when its DIP size is unchanged; re-syncing
-        // every tick converges within 250 ms of any layout change. With chrome
-        // hidden in fullscreen, pin straight to the client area so the result
-        // never depends on XAML layout state.
-        if IS_FULLSCREEN.load(Ordering::SeqCst) && !ui.controls_visible {
+        // every tick converges within 250 ms of any layout change. In fullscreen
+        // the XAML chrome rows stay collapsed, so pin straight to the client area.
+        if is_fs {
             player::fill_client_area();
         } else {
             sync_mpv_bounds(&ui.video_stage);
+        }
+
+        // Fullscreen transition hook — catches every toggle path (button,
+        // double-tap, Win+Shift+Enter, Escape). The translucent overlay
+        // controls exist only while fullscreen.
+        if is_fs != ui.was_fullscreen {
+            ui.was_fullscreen = is_fs;
+            if is_fs {
+                let hwnd = UI.with(|ui| ui.borrow().as_ref().and_then(|h| window_hwnd(&h.window)));
+                if let Some(hwnd) = hwnd {
+                    overlay::ensure_created(hwnd);
+                    overlay::sync_to_client_area();
+                    overlay::set_bar_visible(true);
+                }
+            } else {
+                overlay::hide_all();
+            }
         }
 
         let Some((pos, dur, is_playing)) = progress else {
@@ -3358,13 +3374,17 @@ fn tick_player_ui() {
             }
         }
 
-        // Windows Media Player behavior: in fullscreen, auto-hide chrome after 3s idle.
-        if IS_FULLSCREEN.load(Ordering::SeqCst)
-            && is_playing
-            && ui.controls_visible
-            && ui.last_input.elapsed() >= std::time::Duration::from_secs(3)
-        {
-            set_player_chrome(ui, false);
+        if is_fs {
+            // Windows Media Player behavior: the translucent overlay bar stays
+            // up while paused or while there is recent input (including inside
+            // the bar itself), and fades out after 3s of idle playback.
+            let bar_active = overlay::bar_input_elapsed()
+                .map(|e| e < std::time::Duration::from_secs(3))
+                .unwrap_or(false);
+            let idle = ui.last_input.elapsed() >= std::time::Duration::from_secs(3) && !bar_active;
+            overlay::set_bar_visible(!is_playing || !idle);
+            overlay::sync_to_client_area();
+            overlay::update_progress(pos, dur, is_playing);
         }
 
         SYNCING_SEEK.store(true, Ordering::SeqCst);
@@ -3384,6 +3404,9 @@ fn tick_player_ui() {
 
         if ui.last_playing != Some(is_playing) {
             ui.last_playing = Some(is_playing);
+            if is_fs {
+                overlay::flash_play_pause(!is_playing);
+            }
             let sym = if is_playing {
                 mxc::Symbol::Pause
             } else {

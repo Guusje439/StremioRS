@@ -289,6 +289,15 @@ pub fn toggle_mute() -> bool {
     })
 }
 
+pub fn is_muted() -> bool {
+    NATIVE_PLAYER.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|p| p.is_muted())
+            .unwrap_or(false)
+    })
+}
+
 fn map_tracks(tracks: &[MpvTrackInfo], kind: &str) -> Vec<MediaTrack> {
     tracks
         .iter()

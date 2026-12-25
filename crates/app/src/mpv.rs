@@ -421,6 +421,10 @@ impl MpvPlayer {
         self.muted
     }
 
+    pub fn is_muted(&self) -> bool {
+        self.get_flag("mute").unwrap_or(false)
+    }
+
     pub fn playback_progress(&self) -> Option<(f64, f64, bool)> {
         let pos = self.get_double("time-pos").unwrap_or(0.0).max(0.0);
         let dur = self.get_double("duration").unwrap_or(0.0).max(0.0);
