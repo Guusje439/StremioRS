@@ -58,8 +58,7 @@ const SURFACE_CARD_ELEVATED: u32 = 0x8C_24_24_30;
 const SURFACE_CARD_ACTIVE: u32 = 0x9E_2C_27_46;
 const SURFACE_POSTER_FALLBACK: u32 = 0xCC_1E_1E_28;
 const SURFACE_HERO_SCRIM: u32 = 0xC8_0A_0A_10;
-const SURFACE_PLAYER_TOP: u32 = 0xA8_08_08_0C;
-const SURFACE_PLAYER_DECK: u32 = 0xE2_14_14_1A;
+const SURFACE_PLAYER_DECK: u32 = 0xEC_12_12_18;
 const BORDER_SUBTLE: u32 = 0x16_FF_FF_FF;
 const BORDER_ACCENT: u32 = 0xCC_8B_6B_FF;
 const STREMIO_PURPLE: u32 = 0xFF_7B_5B_F5;
@@ -101,8 +100,7 @@ fn map_color(color: u32) -> u32 {
         SURFACE_CARD_ELEVATED => 0x8C_FF_FF_FF,
         SURFACE_POSTER_FALLBACK => 0xCC_E8_E8_EC,
         SURFACE_HERO_SCRIM => 0xC8_F6_F6_F8,
-        SURFACE_PLAYER_TOP => 0xA8_F5_F5_F7,
-        SURFACE_PLAYER_DECK => 0xE2_F5_F5_F7,
+        SURFACE_PLAYER_DECK => 0xEC_F6_F6_FA,
         BORDER_SUBTLE => 0x1F_00_00_00,
         TEXT_PRIMARY => 0xFF_1B_1B_1F,
         TEXT_SECONDARY => 0xFF_5D_5D_66,
@@ -135,8 +133,11 @@ struct UiHandles {
     app_window: Option<AppWindow>,
     backdrop: Option<BackdropController>,
     root: mxc::Grid,
+    top_row: mxc::RowDefinition,
     title_bar: mxc::Grid,
     top_bar_border: mxc::Border,
+    brand_title: mxc::TextBlock,
+    right_actions: mxc::StackPanel,
     last_theme_rev: u32,
     rail_host: mxc::Border,
     rail_stack: mxc::StackPanel,
@@ -160,6 +161,7 @@ struct PlayerUiHandles {
     play_pause_btn: mxc::Button,
     was_fullscreen: bool,
     last_input: Instant,
+    last_cursor: Option<(i32, i32)>,
     last_playing: Option<bool>,
     last_elapsed_sec: u64,
     last_duration_sec: u64,
@@ -179,7 +181,6 @@ impl Drop for PlayerUiHandles {
 static SYNCING_SEEK: AtomicBool = AtomicBool::new(false);
 static BOARD_CODEC_BANNER_DISMISSED: AtomicBool = AtomicBool::new(false);
 static IS_FULLSCREEN: AtomicBool = AtomicBool::new(false);
-static PLAYER_TITLEBAR_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static UI: RefCell<Option<UiHandles>> = RefCell::new(None);
@@ -276,8 +277,11 @@ impl IApplicationOverrides_Impl for App {
 
         let (
             root,
+            top_row,
             title_bar,
             top_bar_border,
+            brand_title,
+            right_actions,
             rail_host,
             rail_stack,
             rail_settings_host,
@@ -290,7 +294,9 @@ impl IApplicationOverrides_Impl for App {
             codec_warning_btn,
             dispatcher_queue,
         ) = build_shell(&window, backdrop.is_some(), &self.store)?;
-        root.SetRequestedTheme(requested_theme(initial_state.preferences.theme))?;
+        let init_theme = requested_theme(initial_state.preferences.theme);
+        root.SetRequestedTheme(init_theme)?;
+        let _ = title_bar.SetRequestedTheme(init_theme);
         window.SetContent(&root)?;
         let _ = window.SetTitleBar(&title_bar);
 
@@ -300,8 +306,11 @@ impl IApplicationOverrides_Impl for App {
             app_window: app_window.clone(),
             backdrop,
             root: root.clone(),
+            top_row,
             title_bar,
             top_bar_border,
+            brand_title,
+            right_actions,
             last_theme_rev: crate::theme::rev(),
             rail_host,
             rail_stack,
@@ -436,8 +445,11 @@ fn build_shell(
     store: &Arc<AppStore>,
 ) -> Result<(
     mxc::Grid,
+    mxc::RowDefinition,
     mxc::Grid,
     mxc::Border,
+    mxc::TextBlock,
+    mxc::StackPanel,
     mxc::Border,
     mxc::StackPanel,
     mxc::Grid,
@@ -463,7 +475,7 @@ fn build_shell(
     let row_defs = root.RowDefinitions()?;
     let top_row = mxc::RowDefinition::new()?;
     top_row.SetHeight(mux::GridLength {
-        Value: 54.0,
+        Value: 48.0,
         GridUnitType: mux::GridUnitType::Pixel,
     })?;
     let body_row = mxc::RowDefinition::new()?;
@@ -474,8 +486,8 @@ fn build_shell(
     row_defs.Append(&top_row)?;
     row_defs.Append(&body_row)?;
 
-    // Clean Windows 11 Mica top bar (passed directly to Window::SetTitleBar so empty space drags
-    // while interactive child controls like AutoSuggestBox and Buttons remain fully clickable).
+    // Unified Windows 11 48px title bar across all views (including Player) so the
+    // Back button never shifts position or duplicates across screens.
     let top_bar_border = mxc::Border::new()?;
     top_bar_border.SetBackground(&solid_brush(SURFACE_TOPBAR)?)?;
     mxc::Grid::SetRow(&top_bar_border, 0)?;
@@ -484,11 +496,11 @@ fn build_shell(
     top_bar.SetBackground(&solid_brush(SURFACE_TRANSPARENT)?)?;
     let top_cols = top_bar.ColumnDefinitions()?;
     for (val, unit) in [
-        (80.0, mux::GridUnitType::Pixel), // Custom StremioRS logo aligned over left rail
-        (170.0, mux::GridUnitType::Pixel), // Borderless Back + StremioRS title
-        (1.0, mux::GridUnitType::Star),   // Centered Search bar + drag area
-        (240.0, mux::GridUnitType::Pixel), // Status + borderless Fullscreen & Account
-        (150.0, mux::GridUnitType::Pixel), // Native Windows 11 Min/Max/Close reserve
+        (54.0, mux::GridUnitType::Pixel),  // Fixed consistent Back button slot across all views
+        (240.0, mux::GridUnitType::Pixel), // App logo + contextual title ("StremioRS" / film name)
+        (1.0, mux::GridUnitType::Star),    // Centered Search pill + drag area
+        (240.0, mux::GridUnitType::Pixel), // Status + Codec warning + Account
+        (148.0, mux::GridUnitType::Pixel), // Native Windows 11 Min/Max/Close reserve
     ] {
         let cd = mxc::ColumnDefinition::new()?;
         cd.SetWidth(mux::GridLength {
@@ -498,10 +510,44 @@ fn build_shell(
         top_cols.Append(&cd)?;
     }
 
-    // Col 0: Custom StremioRS Fluent app logo button
+    // Col 0: Consistent top-left Back button (identical position in Browse, Detail & Player)
+    let back_btn = fluent_icon_button(mxc::Symbol::Back, 34.0, "Back", "Back (Alt+Left)")?;
+    back_btn.SetHorizontalAlignment(mux::HorizontalAlignment::Center)?;
+    back_btn.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+    back_btn.SetIsEnabled(false)?;
+    attach_accelerator(&back_btn, VirtualKey::Left, VirtualKeyModifiers::Menu, None);
+    let store_back = Arc::clone(store);
+    let back_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+        if store_back.snapshot().active_view == View::Player {
+            flush_playback_progress();
+            PLAYER_UI.with(|slot| *slot.borrow_mut() = None);
+            player::shutdown();
+            overlay::hide_all();
+            store_back.dispatch(AppAction::ClosePlayer);
+        } else {
+            store_back.dispatch(AppAction::GoBack);
+        }
+        Ok(())
+    });
+    back_btn.Click(&back_handler)?;
+    mxc::Grid::SetColumn(&back_btn, 0)?;
+    top_bar.Children()?.Append(&back_btn)?;
+
+    // Col 1: StremioRS Fluent app logo + title ("StremioRS" or playing film title)
+    let left_nav = mxc::StackPanel::new()?;
+    left_nav.SetOrientation(mxc::Orientation::Horizontal)?;
+    left_nav.SetSpacing(10.0)?;
+    left_nav.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+    left_nav.SetMargin(mux::Thickness {
+        Left: 2.0,
+        Top: 0.0,
+        Right: 8.0,
+        Bottom: 0.0,
+    })?;
+
     let emblem_btn = mxc::Button::new()?;
-    emblem_btn.SetWidth(36.0)?;
-    emblem_btn.SetHeight(36.0)?;
+    emblem_btn.SetWidth(32.0)?;
+    emblem_btn.SetHeight(32.0)?;
     emblem_btn.SetPadding(mux::Thickness {
         Left: 2.0,
         Top: 2.0,
@@ -516,10 +562,9 @@ fn build_shell(
         Right: 0.0,
         Bottom: 0.0,
     })?;
-    emblem_btn.SetHorizontalAlignment(mux::HorizontalAlignment::Center)?;
     emblem_btn.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
     set_accessibility(&emblem_btn, "Home", "Go to Board");
-    if let Some(logo_img) = load_local_logo_image(30.0) {
+    if let Some(logo_img) = load_local_logo_image(26.0) {
         emblem_btn.SetContent(&logo_img)?;
     } else {
         emblem_btn.SetBackground(&solid_brush(STREMIO_PURPLE)?)?;
@@ -529,49 +574,35 @@ fn build_shell(
     }
     let store_home = Arc::clone(store);
     let home_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+        if store_home.snapshot().active_view == View::Player {
+            flush_playback_progress();
+            PLAYER_UI.with(|slot| *slot.borrow_mut() = None);
+            player::shutdown();
+            overlay::hide_all();
+        }
         store_home.dispatch(AppAction::SetView(View::Board));
         Ok(())
     });
     emblem_btn.Click(&home_handler)?;
-    mxc::Grid::SetColumn(&emblem_btn, 0)?;
-    top_bar.Children()?.Append(&emblem_btn)?;
-
-    // Col 1: Borderless Back button + StremioRS label
-    let left_nav = mxc::StackPanel::new()?;
-    left_nav.SetOrientation(mxc::Orientation::Horizontal)?;
-    left_nav.SetSpacing(8.0)?;
-    left_nav.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
-    left_nav.SetMargin(mux::Thickness {
-        Left: 4.0,
-        Top: 0.0,
-        Right: 0.0,
-        Bottom: 0.0,
-    })?;
-
-    let back_btn = fluent_icon_button(mxc::Symbol::Back, 34.0, "Back", "Back (Alt+Left)")?;
-    back_btn.SetIsEnabled(false)?;
-    attach_accelerator(&back_btn, VirtualKey::Left, VirtualKeyModifiers::Menu, None);
-    let store_back = Arc::clone(store);
-    let back_handler = mux::RoutedEventHandler::new(move |_s, _a| {
-        store_back.dispatch(AppAction::GoBack);
-        Ok(())
-    });
-    back_btn.Click(&back_handler)?;
-    left_nav.Children()?.Append(&back_btn)?;
+    left_nav.Children()?.Append(&emblem_btn)?;
 
     let brand_title = styled_text("StremioRS", 15.0, TEXT_PRIMARY, Some(FONT_SEMIBOLD))?;
     brand_title.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+    brand_title.SetMaxWidth(185.0)?;
+    brand_title.SetMaxLines(1)?;
+    brand_title.SetTextTrimming(mux::TextTrimming::CharacterEllipsis)?;
     left_nav.Children()?.Append(&brand_title)?;
 
     mxc::Grid::SetColumn(&left_nav, 1)?;
     top_bar.Children()?.Append(&left_nav)?;
 
-    // Col 2: Stremio's iconic centered Search or paste link bar
+    // Col 2: Stremio's iconic centered Search or paste link pill bar
     let search_box = mxc::AutoSuggestBox::new()?;
     search_box.SetPlaceholderText(&h("Search or paste link"))?;
     search_box.SetQueryIcon(&mxc::SymbolIcon::CreateInstanceWithSymbol(
         mxc::Symbol::Find,
     )?)?;
+    search_box.SetCornerRadius(corner_radius(16.0))?;
     search_box.SetWidth(420.0)?;
     search_box.SetMaxWidth(460.0)?;
     search_box.SetHorizontalAlignment(mux::HorizontalAlignment::Center)?;
@@ -782,8 +813,11 @@ fn build_shell(
     let dispatcher_queue = window.DispatcherQueue()?;
     Ok((
         root,
+        top_row,
         top_bar,
         top_bar_border,
+        brand_title,
+        right_actions,
         rail_host,
         rail_stack,
         rail_settings_host,
@@ -966,7 +1000,9 @@ fn render_state(state: AppState) -> Result<()> {
         if theme_rev != handles.last_theme_rev || want_light != crate::theme::is_light() {
             crate::theme::set_effective_light(want_light);
             handles.last_theme_rev = crate::theme::rev();
-            let _ = handles.root.SetRequestedTheme(requested_theme(pref));
+            let req = requested_theme(pref);
+            let _ = handles.root.SetRequestedTheme(req);
+            let _ = handles.title_bar.SetRequestedTheme(req);
             let _ = handles
                 .root
                 .SetBackground(&solid_brush(if handles.backdrop.is_some() {
@@ -977,15 +1013,21 @@ fn render_state(state: AppState) -> Result<()> {
             let _ = handles
                 .top_bar_border
                 .SetBackground(&solid_brush(SURFACE_TOPBAR)?);
+            let _ = handles.rail_host.SetBackground(&solid_brush(SURFACE_RAIL)?);
+            let _ = handles
+                .brand_title
+                .SetForeground(&solid_brush(TEXT_PRIMARY)?);
             let _ = handles.status_text.SetForeground(&solid_brush(TEXT_MUTED)?);
             if let Some(backdrop) = handles.backdrop.as_mut() {
                 backdrop.set_dark(!want_light, &handles.window);
             }
+            let _ = handles.window.SetTitleBar(&handles.title_bar);
             handles.last_rendered_rev = state.content_rev.wrapping_sub(1);
         }
 
         // Lightweight chrome updates (no page tree rebuild).
         let is_fs = IS_FULLSCREEN.load(Ordering::SeqCst);
+        let in_player = state.active_view == View::Player;
         let clean_status = single_line(&state.status);
         handles.status_text.SetText(&h(&clean_status))?;
         let _ = handles
@@ -995,22 +1037,57 @@ fn render_state(state: AppState) -> Result<()> {
             } else {
                 mux::Visibility::Collapsed
             });
-        let _ = handles.back_btn.SetIsEnabled(state.can_go_back());
+        let _ = handles
+            .back_btn
+            .SetIsEnabled(state.can_go_back() || in_player);
 
-        // Hide the entire main title bar in fullscreen and in the player view, where the
-        // player page supplies its own minimal Windows Media Player style chrome.
-        let hide_shell_chrome = is_fs || state.active_view == View::Player;
-        let _ = handles.top_bar_border.SetVisibility(if hide_shell_chrome {
+        // Unified 48px Windows 11 title bar across ALL windowed views (including Player);
+        // only collapse Row 0 to 0px in Fullscreen so cinema playback goes edge-to-edge.
+        let _ = handles.top_row.SetHeight(mux::GridLength {
+            Value: if is_fs { 0.0 } else { 48.0 },
+            GridUnitType: mux::GridUnitType::Pixel,
+        });
+        let _ = handles.top_bar_border.SetVisibility(if is_fs {
             mux::Visibility::Collapsed
         } else {
             mux::Visibility::Visible
         });
-
-        // Restore the shell drag region when leaving the player view.
-        if state.active_view != View::Player && PLAYER_TITLEBAR_ACTIVE.swap(false, Ordering::SeqCst)
-        {
-            let _ = handles.window.SetTitleBar(&handles.title_bar);
-        }
+        let title_label = if in_player {
+            state
+                .selected_meta
+                .as_ref()
+                .map(|m| m.name.as_str())
+                .unwrap_or("Now Playing")
+        } else {
+            "StremioRS"
+        };
+        let _ = handles.brand_title.SetText(&h(title_label));
+        let browse_vis = if in_player {
+            mux::Visibility::Collapsed
+        } else {
+            mux::Visibility::Visible
+        };
+        let _ = handles.search_box.SetVisibility(browse_vis);
+        let _ = handles.right_actions.SetVisibility(browse_vis);
+        let topbar_bg = if in_player {
+            0xE6_0A_0A_0E
+        } else {
+            SURFACE_TOPBAR
+        };
+        let title_fg = if in_player {
+            TEXT_ON_ACCENT
+        } else {
+            TEXT_PRIMARY
+        };
+        let bar_theme = if in_player {
+            mux::ElementTheme::Dark
+        } else {
+            requested_theme(pref)
+        };
+        let _ = handles.top_bar_border.SetBackground(&solid_brush(topbar_bg)?);
+        let _ = handles.brand_title.SetForeground(&solid_brush(title_fg)?);
+        let _ = handles.title_bar.SetRequestedTheme(bar_theme);
+        let _ = handles.back_btn.SetRequestedTheme(bar_theme);
 
         // Show/hide the persistent top-bar codec warning button based on installed codecs.
         let codecs = player::codec_support();
@@ -2629,8 +2706,8 @@ fn build_detail_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
     Ok(root.cast()?)
 }
 
-/// Native Windows 11 Media Player cinema view: pure hardware-accelerated video stage with
-/// WinUI 3 subtitle overlay, live missing-codec MS Store warning banner, and docked control deck.
+/// Native Windows 11 Media Player cinema view: unified top bar sits in the shell,
+/// leaving pure video stage (`Row 0`) + sleek docked control deck (`Row 1`).
 fn build_player_page(
     state: &AppState,
     store: &Arc<AppStore>,
@@ -2641,11 +2718,10 @@ fn build_player_page(
     root.SetBackground(&solid_brush(0xFF_00_00_00)?)?;
     let is_fs = IS_FULLSCREEN.load(Ordering::SeqCst);
     let prows = root.RowDefinitions()?;
-    // In fullscreen, collapse the player top bar and control deck so video fills everything.
+    // Single video stage + bottom deck (collapses to 0px in fullscreen so video fills 100%).
     for (val, unit) in [
-        (if is_fs { 0.0 } else { 54.0 }, mux::GridUnitType::Pixel),
         (1.0, mux::GridUnitType::Star),
-        (if is_fs { 0.0 } else { 112.0 }, mux::GridUnitType::Pixel),
+        (if is_fs { 0.0 } else { 98.0 }, mux::GridUnitType::Pixel),
     ] {
         let rd = mxc::RowDefinition::new()?;
         rd.SetHeight(mux::GridLength {
@@ -2671,12 +2747,11 @@ fn build_player_page(
         .map(|s| format!("{} {}", s.display_title(), s.display_subtitle()))
         .unwrap_or_default();
 
-    // 1. Row 1: Pure #000000 cinema stage. libmpv renders into a child HWND positioned
-    // exactly over this stage (synced via TransformToVisual on layout/resize/fullscreen).
-    // Subtitles render natively inside libmpv via libass — no WinUI overlay required.
+    // Row 0: Pure #000000 cinema stage. libmpv renders into a child HWND positioned
+    // symmetrically over this stage (with video-align=0 so films stay mathematically centered).
     let video_stage = mxc::Grid::new()?;
     video_stage.SetBackground(&solid_brush(0xFF_00_00_00)?)?;
-    mxc::Grid::SetRow(&video_stage, 1)?;
+    mxc::Grid::SetRow(&video_stage, 0)?;
 
     let double_tap_handler = DoubleTappedEventHandler::new(move |_sender, _args| {
         let now_fs = UI.with(|ui| {
@@ -2742,7 +2817,6 @@ fn build_player_page(
     }
 
     // Sync the libmpv host HWND to the stage's absolute position within the window.
-    // Runs on Loaded (initial layout) and every SizeChanged (resize / fullscreen / DPI).
     let stage_for_loaded = video_stage.clone();
     let loaded_handler = mux::RoutedEventHandler::new(move |_s, _a| {
         sync_mpv_bounds(&stage_for_loaded);
@@ -2759,65 +2833,7 @@ fn build_player_page(
 
     root.Children()?.Append(&video_stage)?;
 
-    // 2. Row 0: Full-width sleek top header (fixed 54px height, matches Windows 11 Media Player)
-    let top_bar = mxc::Border::new()?;
-    top_bar.SetHeight(54.0)?;
-    top_bar.SetBackground(&solid_brush(SURFACE_PLAYER_TOP)?)?;
-    top_bar.SetPadding(mux::Thickness {
-        Left: 18.0,
-        Top: 8.0,
-        Right: 20.0,
-        Bottom: 8.0,
-    })?;
-    top_bar.SetHorizontalAlignment(mux::HorizontalAlignment::Stretch)?;
-    top_bar.SetVerticalAlignment(mux::VerticalAlignment::Stretch)?;
-    mxc::Grid::SetRow(&top_bar, 0)?;
-
-    let top_row = mxc::StackPanel::new()?;
-    top_row.SetOrientation(mxc::Orientation::Horizontal)?;
-    top_row.SetSpacing(12.0)?;
-    top_row.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
-
-    let close_btn = fluent_icon_button(mxc::Symbol::Back, 38.0, "Close Player", "Back (Esc)")?;
-    let store_close = Arc::clone(store);
-    let close_handler = mux::RoutedEventHandler::new(move |_s, _a| {
-        flush_playback_progress();
-        PLAYER_UI.with(|slot| *slot.borrow_mut() = None);
-        player::shutdown();
-        overlay::hide_all();
-        store_close.dispatch(AppAction::ClosePlayer);
-        Ok(())
-    });
-    close_btn.Click(&close_handler)?;
-    top_row.Children()?.Append(&close_btn)?;
-
-    let top_title = styled_text(title_str, 17.0, TEXT_PRIMARY, Some(FONT_SEMIBOLD))?;
-    top_title.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
-    top_title.SetMaxLines(1)?;
-    top_title.SetTextTrimming(mux::TextTrimming::CharacterEllipsis)?;
-    top_row.Children()?.Append(&top_title)?;
-
-    top_bar.SetChild(&top_row)?;
-    root.Children()?.Append(&top_bar)?;
-
-    // The player top bar becomes the window drag region while the player view is active
-    // (the shell title bar is hidden). Restored by render_state when leaving the player.
-    let top_bar_for_loaded = top_bar.clone();
-    let top_bar_loaded = mux::RoutedEventHandler::new(move |_s, _a| {
-        UI.with(|ui| {
-            let borrowed = ui.borrow();
-            if let Some(handles) = borrowed.as_ref() {
-                let _ = handles.window.SetTitleBar(&top_bar_for_loaded);
-                PLAYER_TITLEBAR_ACTIVE.store(true, Ordering::SeqCst);
-            }
-        });
-        Ok(())
-    });
-    let _ = top_bar.Loaded(&top_bar_loaded);
-
-    // Windows Media Player behavior: moving the mouse anywhere on the player page
-    // resets the idle timer; in fullscreen this reveals the translucent overlay
-    // bar on the next UI tick.
+    // Windows Media Player behavior: moving the mouse anywhere resets the idle timer.
     let pointer_handler = PointerEventHandler::new(move |_s, _a| {
         PLAYER_UI.with(|slot| {
             let mut guard = slot.borrow_mut();
@@ -2829,9 +2845,9 @@ fn build_player_page(
     });
     let _ = root.PointerMoved(&pointer_handler);
 
-    // 3. Row 2: Full-width docked Windows 11 Media Player bottom control deck (fixed 112px height)
+    // Row 1: Sleek docked Windows 11 Media Player bottom control deck (98px height)
     let deck = mxc::Border::new()?;
-    deck.SetHeight(112.0)?;
+    deck.SetHeight(98.0)?;
     deck.SetBackground(&solid_brush(SURFACE_PLAYER_DECK)?)?;
     deck.SetBorderBrush(&solid_brush(BORDER_SUBTLE)?)?;
     deck.SetBorderThickness(mux::Thickness {
@@ -2842,16 +2858,16 @@ fn build_player_page(
     })?;
     deck.SetPadding(mux::Thickness {
         Left: 24.0,
-        Top: 8.0,
+        Top: 6.0,
         Right: 24.0,
-        Bottom: 12.0,
+        Bottom: 10.0,
     })?;
     deck.SetHorizontalAlignment(mux::HorizontalAlignment::Stretch)?;
     deck.SetVerticalAlignment(mux::VerticalAlignment::Stretch)?;
-    mxc::Grid::SetRow(&deck, 2)?;
+    mxc::Grid::SetRow(&deck, 1)?;
 
     let deck_stack = mxc::StackPanel::new()?;
-    deck_stack.SetSpacing(6.0)?;
+    deck_stack.SetSpacing(4.0)?;
 
     // Row 1: Full-width Windows 11 timeline seek slider with elapsed & duration
     let timeline_grid = mxc::Grid::new()?;
@@ -2993,18 +3009,17 @@ fn build_player_page(
     center_row.Children()?.Append(&back10)?;
 
     let play_pause_btn = mxc::Button::new()?;
-    play_pause_btn.SetWidth(42.0)?;
-    play_pause_btn.SetHeight(42.0)?;
+    play_pause_btn.SetWidth(40.0)?;
+    play_pause_btn.SetHeight(40.0)?;
     play_pause_btn.SetPadding(mux::Thickness {
         Left: 0.0,
         Top: 0.0,
         Right: 0.0,
         Bottom: 0.0,
     })?;
-    play_pause_btn.SetCornerRadius(corner_radius(21.0))?;
-    // Neutral Fluent fill like Windows 11 Media Player, not the Stremio brand accent.
-    play_pause_btn.SetBackground(&solid_brush(0x2A_FF_FF_FF)?)?;
-    play_pause_btn.SetForeground(&solid_brush(TEXT_PRIMARY)?)?;
+    play_pause_btn.SetCornerRadius(corner_radius(20.0))?;
+    play_pause_btn.SetBackground(&solid_brush(STREMIO_PURPLE)?)?;
+    play_pause_btn.SetForeground(&solid_brush(TEXT_ON_ACCENT)?)?;
     play_pause_btn.SetBorderThickness(mux::Thickness {
         Left: 0.0,
         Top: 0.0,
@@ -3192,6 +3207,7 @@ fn build_player_page(
     root.Children()?.Append(&deck)?;
 
     // Escape exits Fullscreen first, or closes the player back to Detail.
+    // Attached to fs_btn with KeyboardAcceleratorPlacementMode::Hidden so no stray tooltip shows.
     if let Ok(esc_accel) = KeyboardAccelerator::new() {
         let _ = esc_accel.SetKey(VirtualKey::Escape);
         let _ = esc_accel.SetModifiers(VirtualKeyModifiers::None);
@@ -3224,8 +3240,8 @@ fn build_player_page(
         });
         let _ = esc_accel.Invoked(&esc_handler);
         let _ =
-            close_btn.SetKeyboardAcceleratorPlacementMode(KeyboardAcceleratorPlacementMode::Hidden);
-        if let Ok(list) = close_btn.KeyboardAccelerators() {
+            fs_btn.SetKeyboardAcceleratorPlacementMode(KeyboardAcceleratorPlacementMode::Hidden);
+        if let Ok(list) = fs_btn.KeyboardAccelerators() {
             let _ = list.Append(&esc_accel);
         }
     }
@@ -3246,6 +3262,7 @@ fn build_player_page(
             // the correct overlay transition (enter/exit fullscreen).
             was_fullscreen: !is_fs,
             last_input: Instant::now(),
+            last_cursor: crate::mica::cursor_position(),
             last_playing: Some(true),
             last_elapsed_sec: u64::MAX,
             last_duration_sec: 0,
@@ -3259,7 +3276,7 @@ fn build_player_page(
 
     std::thread::spawn(move || {
         while alive_flag.load(Ordering::Relaxed) {
-            std::thread::sleep(std::time::Duration::from_millis(250));
+            std::thread::sleep(std::time::Duration::from_millis(200));
             if !alive_flag.load(Ordering::Relaxed) {
                 break;
             }
@@ -3317,6 +3334,7 @@ fn exit_fullscreen_from_overlay() {
 
 fn tick_player_ui() {
     let progress = player::playback_progress();
+    let fg_hwnd = UI.with(|ui| ui.borrow().as_ref().and_then(|h| window_hwnd(&h.window)));
 
     PLAYER_UI.with(|slot| {
         let mut guard = slot.borrow_mut();
@@ -3325,6 +3343,22 @@ fn tick_player_ui() {
         };
 
         let is_fs = IS_FULLSCREEN.load(Ordering::SeqCst);
+        // Poll physical cursor movement so moving the mouse anywhere over libmpv's
+        // video HWND in fullscreen wakes the floating control capsule immediately.
+        if is_fs {
+            if let Some(hwnd) = fg_hwnd {
+                if crate::mica::is_foreground_window(hwnd) {
+                    if let Some(cur) = crate::mica::cursor_position() {
+                        if let Some(prev) = ui.last_cursor {
+                            if (cur.0 - prev.0).abs() >= 2 || (cur.1 - prev.1).abs() >= 2 {
+                                ui.last_input = Instant::now();
+                            }
+                        }
+                        ui.last_cursor = Some(cur);
+                    }
+                }
+            }
+        }
         // Safety-net re-sync of the libmpv host HWND. The FullScreen presenter
         // transition can leave the surface at stale bounds because the stage's
         // SizeChanged does not fire when its DIP size is unchanged; re-syncing

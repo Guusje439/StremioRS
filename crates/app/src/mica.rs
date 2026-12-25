@@ -4,7 +4,7 @@ use windows::core::{IInspectable, Interface, Result, HSTRING, PCWSTR};
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::{PointInt32, SizeInt32};
 use windows::System::{DispatcherQueue, DispatcherQueueController};
-use windows::Win32::Foundation::{BOOL, HWND};
+use windows::Win32::Foundation::{BOOL, HWND, POINT};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMWINDOWATTRIBUTE,
@@ -13,7 +13,9 @@ use windows::Win32::System::WinRT::{
     CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, GetForegroundWindow, SW_SHOWNORMAL,
+};
 use windows_app::Microsoft::UI::Composition::ICompositionSupportsSystemBackdrop;
 use windows_app::Microsoft::UI::Composition::SystemBackdrops::{
     DesktopAcrylicController, MicaController, MicaKind, SystemBackdropConfiguration,
@@ -417,6 +419,21 @@ fn apply_dwm_mica_fallback(hwnd: HWND, style: MicaStyle) {
             size_of::<i32>() as u32,
         );
     }
+}
+
+pub fn cursor_position() -> Option<(i32, i32)> {
+    let mut pt = POINT::default();
+    unsafe {
+        if GetCursorPos(&mut pt).as_bool() {
+            Some((pt.x, pt.y))
+        } else {
+            None
+        }
+    }
+}
+
+pub fn is_foreground_window(hwnd: HWND) -> bool {
+    unsafe { GetForegroundWindow() == hwnd }
 }
 
 pub fn open_uri(uri: &str) -> Result<()> {

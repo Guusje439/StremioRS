@@ -266,6 +266,11 @@ impl MpvPlayer {
                 ("demuxer-readahead-secs", "20"),
                 ("sub-ass", "yes"),
                 ("blend-subtitles", "yes"),
+                ("keepaspect", "yes"),
+                ("video-align-x", "0"),
+                ("video-align-y", "0"),
+                ("background", "color"),
+                ("background-color", "#000000"),
                 ("user-agent", "StremioRS/0.1 (Windows NT 10.0; Win64; x64)"),
             ] {
                 if let (Ok(ck), Ok(cv)) = (CString::new(k), CString::new(v)) {

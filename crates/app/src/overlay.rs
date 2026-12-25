@@ -21,7 +21,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Brush, ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush,
-    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    ID2D1StrokeStyle, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_2_2,
     D2D1_GRADIENT_STOP, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
@@ -34,9 +34,9 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, CreatedHDC, DeleteDC, DeleteObject, GetDC, ReleaseDC,
-    SelectObject, AC_SRC_ALPHA, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, DIB_RGB_COLORS,
-    HBITMAP, HDC, HGDIOBJ, RGBQUAD,
+    ClientToScreen, CreateCompatibleDC, CreateDIBSection, CreatedHDC, DeleteDC, DeleteObject,
+    GetDC, ReleaseDC, SelectObject, AC_SRC_ALPHA, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+    DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, RGBQUAD,
 };
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmap, IWICImagingFactory,
@@ -48,9 +48,9 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, KillTimer, RegisterClassW,
     SetTimer, SetWindowPos, ShowWindow, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, HTTRANSPARENT,
-    HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOW, ULW_ALPHA, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_TIMER, WNDCLASSW, WNDPROC, WS_CHILD,
-    WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_TIMER, WNDCLASSW, WNDPROC,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 const BAR_CLASS: &str = "StremioRsOverlayBar";
@@ -58,13 +58,16 @@ const FLASH_CLASS: &str = "StremioRsOverlayFlash";
 const BAR_TIMER_ID: usize = 1;
 const FLASH_TIMER_ID: usize = 2;
 const TIMER_MS: u32 = 16;
-const FADE_STEP: f32 = 0.14;
-const BAR_HEIGHT_DIPS: f32 = 100.0;
-const FLASH_SIZE_DIPS: f32 = 180.0;
+const FADE_STEP: f32 = 0.16;
+const BAR_HEIGHT_DIPS: f32 = 96.0;
+const BAR_MAX_WIDTH_DIPS: f32 = 960.0;
+const BAR_BOTTOM_MARGIN_DIPS: f32 = 24.0;
+const BAR_SIDE_MARGIN_DIPS: f32 = 32.0;
+const FLASH_SIZE_DIPS: f32 = 160.0;
 const FLASH_HOLD: Duration = Duration::from_millis(350);
 const FLASH_FADE: Duration = Duration::from_millis(300);
 const GLYPH_FONT: &str = "Segoe Fluent Icons";
-const TEXT_FONT: &str = "Segoe UI";
+const TEXT_FONT: &str = "Segoe UI Variable";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Button {
@@ -488,15 +491,21 @@ unsafe fn draw_bar(
     rt.BeginDraw();
     rt.Clear(&color(0.0, 0.0, 0.0, 0.0));
 
-    // Translucent smoked-glass gradient background.
+    // Sleek floating Windows 11 frosted glass capsule with subtle 1px border.
+    let corner_r = 16.0 * s;
+    let glass = D2D1_ROUNDED_RECT {
+        rect: rect(0.5, 0.5, w - 1.0, h - 1.0),
+        radiusX: corner_r,
+        radiusY: corner_r,
+    };
     let stops = [
         D2D1_GRADIENT_STOP {
             position: 0.0,
-            color: color(0.0, 0.0, 0.0, 0.25 * alpha),
+            color: color(0.08, 0.08, 0.12, 0.84 * alpha),
         },
         D2D1_GRADIENT_STOP {
             position: 1.0,
-            color: color(0.0, 0.0, 0.0, 0.68 * alpha),
+            color: color(0.05, 0.05, 0.08, 0.92 * alpha),
         },
     ];
     let collection =
@@ -508,7 +517,9 @@ unsafe fn draw_bar(
     let background = rt
         .CreateLinearGradientBrush(&gradient_props, std::ptr::null(), &collection)?
         .cast::<ID2D1Brush>()?;
-    rt.FillRectangle(&rect(0.0, 0.0, w, h), &background);
+    rt.FillRoundedRectangle(&glass, &background);
+    let border = solid(rt, &color(1.0, 1.0, 1.0, 0.16 * alpha))?.cast::<ID2D1Brush>()?;
+    rt.DrawRoundedRectangle(&glass, &border, (1.0 * s).max(1.0), None::<ID2D1StrokeStyle>);
 
     // Seek bar: track, accent fill, hover/drag knob.
     let fraction = if st.dragging_seek {
@@ -717,21 +728,49 @@ fn client_metrics(parent: HWND) -> (i32, i32, f32) {
     }
 }
 
+fn bar_pixel_dims(cw: i32, s: f32) -> (i32, i32) {
+    let side_margin = (BAR_SIDE_MARGIN_DIPS * s * 2.0) as i32;
+    let max_w = (BAR_MAX_WIDTH_DIPS * s) as i32;
+    let bar_w = (cw - side_margin).clamp(240, max_w.max(240));
+    let bar_h = ((BAR_HEIGHT_DIPS * s) as i32).max(8);
+    (bar_w, bar_h)
+}
+
 fn position_windows(st: &OverlayState) {
     let (cw, ch) = st.client;
     let s = st.scale;
-    let bar_h = (BAR_HEIGHT_DIPS * s) as i32;
+    let (bar_w, bar_h) = bar_pixel_dims(cw, s);
+    let bottom_margin = (BAR_BOTTOM_MARGIN_DIPS * s) as i32;
     let flash_size = (FLASH_SIZE_DIPS * s) as i32;
+
+    let mut bar_pt = windows::Win32::Foundation::POINT {
+        x: (cw - bar_w) / 2,
+        y: ch - bar_h - bottom_margin,
+    };
+    let mut flash_pt = windows::Win32::Foundation::POINT {
+        x: (cw - flash_size) / 2,
+        y: (ch - flash_size) / 2,
+    };
     unsafe {
+        let _ = ClientToScreen(st.parent, &mut bar_pt);
+        let _ = ClientToScreen(st.parent, &mut flash_pt);
         if let Some(bar) = st.bar.as_ref() {
-            let _ = SetWindowPos(bar.hwnd, HWND_TOP, 0, ch - bar_h, cw, bar_h, SWP_NOACTIVATE);
+            let _ = SetWindowPos(
+                bar.hwnd,
+                HWND_TOP,
+                bar_pt.x,
+                bar_pt.y,
+                bar_w,
+                bar_h,
+                SWP_NOACTIVATE,
+            );
         }
         if let Some(flash) = st.flash.as_ref() {
             let _ = SetWindowPos(
                 flash.hwnd,
                 HWND_TOP,
-                (cw - flash_size) / 2,
-                (ch - flash_size) / 2,
+                flash_pt.x,
+                flash_pt.y,
                 flash_size,
                 flash_size,
                 SWP_NOACTIVATE,
@@ -752,18 +791,18 @@ unsafe fn register_class(hinstance: HINSTANCE, name: &str, proc: WNDPROC) {
     let _ = RegisterClassW(&wc);
 }
 
-unsafe fn create_layered_child(hinstance: HINSTANCE, class: &str, parent: HWND) -> HWND {
+unsafe fn create_layered_popup(hinstance: HINSTANCE, class: &str, owner: HWND) -> HWND {
     let class_w = wide_null(class);
     CreateWindowExW(
-        WS_EX_LAYERED | WS_EX_NOACTIVATE,
+        WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
         PCWSTR(class_w.as_ptr()),
         PCWSTR::default(),
-        WS_CHILD | WS_CLIPSIBLINGS,
+        WS_POPUP,
         0,
         0,
         8,
         8,
-        parent,
+        owner,
         None,
         hinstance,
         std::ptr::null(),
@@ -791,17 +830,17 @@ pub fn ensure_created(parent: HWND) {
             let hinstance = GetModuleHandleW(PCWSTR::default()).unwrap_or_default();
             register_class(hinstance, BAR_CLASS, Some(bar_wndproc));
             register_class(hinstance, FLASH_CLASS, Some(flash_wndproc));
-            let bar_hwnd = create_layered_child(hinstance, BAR_CLASS, parent);
-            let flash_hwnd = create_layered_child(hinstance, FLASH_CLASS, parent);
+            let bar_hwnd = create_layered_popup(hinstance, BAR_CLASS, parent);
+            let flash_hwnd = create_layered_popup(hinstance, FLASH_CLASS, parent);
             if bar_hwnd.0 == 0 || flash_hwnd.0 == 0 {
                 tracing::warn!("overlay: failed to create layered windows");
                 return;
             }
             let (cw, ch, scale) = client_metrics(parent);
-            let bar_h = ((BAR_HEIGHT_DIPS * scale) as i32).max(8);
+            let (bar_w, bar_h) = bar_pixel_dims(cw, scale);
             let flash_size = ((FLASH_SIZE_DIPS * scale) as i32).max(8);
             let (Ok(bar), Ok(flash)) = (
-                Surface::create(&factories, bar_hwnd, cw, bar_h),
+                Surface::create(&factories, bar_hwnd, bar_w, bar_h),
                 Surface::create(&factories, flash_hwnd, flash_size, flash_size),
             ) else {
                 tracing::warn!("overlay: failed to create rendering surfaces");
@@ -829,16 +868,17 @@ pub fn sync_to_client_area() {
         }
         let (cw, ch, scale) = client_metrics(st.parent);
         if (cw, ch) == st.client && (scale - st.scale).abs() < 0.01 {
+            position_windows(&st);
             return;
         }
         st.client = (cw, ch);
         st.scale = scale;
-        let bar_h = ((BAR_HEIGHT_DIPS * scale) as i32).max(8);
+        let (bar_w, bar_h) = bar_pixel_dims(cw, scale);
         let flash_size = ((FLASH_SIZE_DIPS * scale) as i32).max(8);
         let bar_size_changed = st
             .bar
             .as_ref()
-            .map(|b| b.width != cw || b.height != bar_h)
+            .map(|b| b.width != bar_w || b.height != bar_h)
             .unwrap_or(false);
         let flash_size_changed = st
             .flash
@@ -853,7 +893,7 @@ pub fn sync_to_client_area() {
                         if let Some(old) = st.bar.take() {
                             let hwnd = old.hwnd;
                             old.destroy();
-                            if let Ok(surface) = Surface::create(&factories, hwnd, cw, bar_h) {
+                            if let Ok(surface) = Surface::create(&factories, hwnd, bar_w, bar_h) {
                                 st.bar = Some(surface);
                             }
                         }
@@ -903,6 +943,7 @@ pub fn set_bar_visible(visible: bool) {
         st.bar_target_visible = visible;
         if visible && st.bar_alpha <= 0.001 {
             show_now = true;
+            st.bar_alpha = st.bar_alpha.max(0.05);
         }
         if !st.bar_timer {
             st.bar_timer = true;
@@ -915,7 +956,7 @@ pub fn set_bar_visible(visible: bool) {
     }
     unsafe {
         if show_now {
-            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             let _ = SetWindowPos(
                 hwnd,
                 HWND_TOP,
@@ -984,7 +1025,7 @@ pub fn flash_play_pause(paused: bool) {
         return;
     }
     unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let _ = SetWindowPos(
             hwnd,
             HWND_TOP,
