@@ -90,7 +90,7 @@ impl BackdropController {
         if MicaController::IsSupported().unwrap_or(false) {
             let config = SystemBackdropConfiguration::new()?;
             config.SetIsInputActive(true)?;
-            config.SetTheme(SystemBackdropTheme::Dark)?;
+            config.SetTheme(backdrop_theme())?;
             wire_activation(window, &config)?;
 
             let mica = MicaController::new()?;
@@ -111,7 +111,7 @@ impl BackdropController {
         if DesktopAcrylicController::IsSupported().unwrap_or(false) {
             let config = SystemBackdropConfiguration::new()?;
             config.SetIsInputActive(true)?;
-            config.SetTheme(SystemBackdropTheme::Dark)?;
+            config.SetTheme(backdrop_theme())?;
             wire_activation(window, &config)?;
 
             let acrylic = DesktopAcrylicController::new()?;
@@ -139,6 +139,24 @@ impl BackdropController {
             style,
             label: "DWM Mica (Fallback)",
         })
+    }
+
+    /// Switches the backdrop between light and dark mode at runtime.
+    pub fn set_dark(&mut self, dark: bool, window: &Window) {
+        let theme = if dark {
+            SystemBackdropTheme::Dark
+        } else {
+            SystemBackdropTheme::Light
+        };
+        if let Some(config) = self._config.as_ref() {
+            let _ = config.SetTheme(theme);
+        }
+        if let Some(hwnd) = window_hwnd(window) {
+            apply_dark_dwm_chrome(hwnd);
+            if matches!(self.controller, ActiveController::DwmOnly) {
+                apply_dwm_mica_fallback(hwnd, self.style);
+            }
+        }
     }
 
     pub fn set_style(&mut self, style: MicaStyle, window: &Window) -> Result<()> {
@@ -242,6 +260,9 @@ pub fn configure_app_window(
     Some(app_window)
 }
 
+/// Saved window geometry before entering fullscreen, restored on exit.
+static SAVED_BOUNDS: std::sync::Mutex<Option<(i32, i32, i32, i32)>> = std::sync::Mutex::new(None);
+
 pub fn toggle_fullscreen(app_window: &AppWindow) -> bool {
     let is_fullscreen = app_window
         .Presenter()
@@ -249,13 +270,36 @@ pub fn toggle_fullscreen(app_window: &AppWindow) -> bool {
         .and_then(|p| p.Kind().ok())
         .map(|k| k == AppWindowPresenterKind::FullScreen)
         .unwrap_or(false);
-    let next = if is_fullscreen {
-        AppWindowPresenterKind::Default
+    if is_fullscreen {
+        exit_fullscreen_inner(app_window);
+        false
     } else {
-        AppWindowPresenterKind::FullScreen
-    };
-    let _ = app_window.SetPresenterByKind(next);
-    !is_fullscreen
+        // Save current window geometry so we can restore it on exit.
+        if let Ok(pos) = app_window.Position() {
+            if let Ok(size) = app_window.Size() {
+                if let Ok(mut saved) = SAVED_BOUNDS.lock() {
+                    *saved = Some((pos.X, pos.Y, size.Width, size.Height));
+                }
+            }
+        }
+        let _ = app_window.SetPresenterByKind(AppWindowPresenterKind::FullScreen);
+        true
+    }
+}
+
+fn exit_fullscreen_inner(app_window: &AppWindow) {
+    let _ = app_window.SetPresenterByKind(AppWindowPresenterKind::Default);
+    // Restore saved window geometry — SetPresenterByKind(Default) alone may not
+    // restore the exact pre-fullscreen size/position with a custom title bar.
+    if let Ok(saved) = SAVED_BOUNDS.lock() {
+        if let Some((x, y, w, h)) = *saved {
+            let _ = app_window.Move(PointInt32 { X: x, Y: y });
+            let _ = app_window.Resize(SizeInt32 {
+                Width: w.max(800),
+                Height: h.max(560),
+            });
+        }
+    }
 }
 
 pub fn exit_fullscreen_if_active(app_window: &AppWindow) -> bool {
@@ -266,7 +310,7 @@ pub fn exit_fullscreen_if_active(app_window: &AppWindow) -> bool {
         .map(|k| k == AppWindowPresenterKind::FullScreen)
         .unwrap_or(false);
     if is_fullscreen {
-        let _ = app_window.SetPresenterByKind(AppWindowPresenterKind::Default);
+        exit_fullscreen_inner(app_window);
         true
     } else {
         false
@@ -321,9 +365,17 @@ pub fn window_hwnd(window: &Window) -> Option<HWND> {
     }
 }
 
+fn backdrop_theme() -> SystemBackdropTheme {
+    if crate::theme::is_light() {
+        SystemBackdropTheme::Light
+    } else {
+        SystemBackdropTheme::Dark
+    }
+}
+
 fn apply_dark_dwm_chrome(hwnd: HWND) {
     unsafe {
-        let dark = BOOL(1);
+        let dark = BOOL(if crate::theme::is_light() { 0 } else { 1 });
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,

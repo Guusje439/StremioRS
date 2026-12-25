@@ -7,9 +7,11 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 use stremio_core_rs::addon::AddonResource;
 use stremio_core_rs::{
-    AppAction, AppState, AppStore, CatalogItem, LibraryItem, MetaDetail, Stream, Subtitle, View,
+    AppAction, AppState, AppStore, CatalogItem, LibraryItem, MetaDetail, Stream, Subtitle,
+    ThemePreference, View,
 };
 use windows::core::{implement, IInspectable, Interface, Result, HSTRING};
 use windows::Foundation::TypedEventHandler;
@@ -25,7 +27,7 @@ use windows_app::Microsoft::UI::Xaml::Controls::Primitives::RangeBaseValueChange
 use windows_app::Microsoft::UI::Xaml::Controls::XamlControlsResources;
 use windows_app::Microsoft::UI::Xaml::Input::{
     DoubleTappedEventHandler, KeyboardAccelerator, KeyboardAcceleratorInvokedEventArgs,
-    KeyboardAcceleratorPlacementMode,
+    KeyboardAcceleratorPlacementMode, PointerEventHandler,
 };
 use windows_app::Microsoft::UI::Xaml::Markup::{
     IXamlMetadataProvider, IXamlMetadataProvider_Impl, XmlnsDefinition,
@@ -70,7 +72,54 @@ const WARNING_ACCENT: u32 = 0xFF_FF_B9_00;
 const WARNING_TEXT_DARK: u32 = 0xFF_14_12_0E;
 const STATUS_OK_BG: u32 = 0x38_22_B3_65;
 const STATUS_WARN_BG: u32 = 0x48_FF_9D_00;
-const SUBTITLE_PILL_BG: u32 = 0xCC_0A_0A_10;
+/// White text for accent-colored backgrounds — stays white in both themes.
+const TEXT_ON_ACCENT: u32 = 0xFF_FF_FF_FF;
+
+/// Maps a dark-palette color to its light-theme equivalent when the effective theme
+/// is light. Unlisted colors (video black, image scrims' text, warning amber, status
+/// badges, over-image elements) pass through unchanged. Accent-driven colors follow
+/// the Windows system accent in both themes.
+fn map_color(color: u32) -> u32 {
+    if !crate::theme::is_light() {
+        return match color {
+            STREMIO_PURPLE => crate::theme::accent(),
+            STREMIO_PURPLE_SOFT => crate::theme::accent_with_alpha(0x34),
+            BORDER_ACCENT => crate::theme::accent_with_alpha(0xCC),
+            SURFACE_CARD_ACTIVE => crate::theme::accent_with_alpha(0x9E),
+            other => other,
+        };
+    }
+    match color {
+        STREMIO_PURPLE => crate::theme::accent(),
+        STREMIO_PURPLE_SOFT => crate::theme::accent_with_alpha(0x34),
+        BORDER_ACCENT => crate::theme::accent_with_alpha(0xCC),
+        SURFACE_CARD_ACTIVE => crate::theme::accent_with_alpha(0x33),
+        SURFACE_TOPBAR => 0x1A_FA_FA_FC,
+        SURFACE_RAIL => 0x28_FA_FA_FC,
+        SURFACE_CARD => 0x6E_FF_FF_FF,
+        SURFACE_CARD_ELEVATED => 0x8C_FF_FF_FF,
+        SURFACE_POSTER_FALLBACK => 0xCC_E8_E8_EC,
+        SURFACE_HERO_SCRIM => 0xC8_F6_F6_F8,
+        SURFACE_PLAYER_TOP => 0xA8_F5_F5_F7,
+        SURFACE_PLAYER_DECK => 0xE2_F5_F5_F7,
+        BORDER_SUBTLE => 0x1F_00_00_00,
+        TEXT_PRIMARY => 0xFF_1B_1B_1F,
+        TEXT_SECONDARY => 0xFF_5D_5D_66,
+        TEXT_MUTED => 0xFF_6E_6E_78,
+        // Inline literals used at call sites:
+        0xFF_0E_0D_16 => 0xFF_F3_F3_F6, // root fallback background
+        0x2A_FF_FF_FF => 0x2A_00_00_00, // play button fill
+        other => other,
+    }
+}
+
+fn requested_theme(pref: ThemePreference) -> mux::ElementTheme {
+    match pref {
+        ThemePreference::System => mux::ElementTheme::Default,
+        ThemePreference::Light => mux::ElementTheme::Light,
+        ThemePreference::Dark => mux::ElementTheme::Dark,
+    }
+}
 
 #[implement(IApplicationOverrides, IXamlMetadataProvider)]
 pub struct App {
@@ -84,6 +133,10 @@ struct UiHandles {
     dispatcher_queue: DispatcherQueue,
     app_window: Option<AppWindow>,
     backdrop: Option<BackdropController>,
+    root: mxc::Grid,
+    title_bar: mxc::Grid,
+    top_bar_border: mxc::Border,
+    last_theme_rev: u32,
     rail_host: mxc::Border,
     rail_stack: mxc::StackPanel,
     rail_settings_host: mxc::Grid,
@@ -93,28 +146,23 @@ struct UiHandles {
     error_bar: mxc::InfoBar,
     status_text: mxc::TextBlock,
     search_box: mxc::AutoSuggestBox,
+    codec_warning_btn: mxc::Button,
     store: Arc<AppStore>,
     last_rendered_rev: u64,
 }
 
 struct PlayerUiHandles {
-    playback_panel: mxc::SwapChainPanel,
+    root_grid: mxc::Grid,
     seek_slider: mxc::Slider,
     elapsed_tb: mxc::TextBlock,
     duration_tb: mxc::TextBlock,
     play_pause_btn: mxc::Button,
-    subtitle_pill: mxc::Border,
-    subtitle_tb: mxc::TextBlock,
-    codec_warning_banner: mxc::Border,
-    codec_warning_title: mxc::TextBlock,
-    codec_warning_body: mxc::TextBlock,
+    controls_visible: bool,
+    last_input: Instant,
     last_playing: Option<bool>,
     last_elapsed_sec: u64,
     last_duration_sec: u64,
     last_synced_sec: u64,
-    last_subtitle_text: Option<String>,
-    last_warning: player::StreamCodecWarning,
-    warning_dismissed: bool,
     active_meta: Option<MetaDetail>,
     active_video_id: Option<String>,
     store: Arc<AppStore>,
@@ -129,12 +177,16 @@ impl Drop for PlayerUiHandles {
 
 static SYNCING_SEEK: AtomicBool = AtomicBool::new(false);
 static BOARD_CODEC_BANNER_DISMISSED: AtomicBool = AtomicBool::new(false);
+static IS_FULLSCREEN: AtomicBool = AtomicBool::new(false);
+static PLAYER_TITLEBAR_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static UI: RefCell<Option<UiHandles>> = RefCell::new(None);
     static PLAYER_UI: RefCell<Option<PlayerUiHandles>> = RefCell::new(None);
     static IMAGE_CACHE: RefCell<HashMap<(String, i32), mxm::Imaging::BitmapImage>> =
         RefCell::new(HashMap::new());
+    static UI_SETTINGS: RefCell<Option<windows::UI::ViewManagement::UISettings>> =
+        RefCell::new(None);
 }
 
 /// Persists and cloud-syncs the current playback position before closing or switching away.
@@ -162,7 +214,6 @@ pub fn shutdown_ui() {
     flush_playback_progress();
     PLAYER_UI.with(|slot| *slot.borrow_mut() = None);
     player::shutdown();
-    crate::dx12::shutdown();
     IMAGE_CACHE.with(|cache| cache.borrow_mut().clear());
     UI.with(|ui| {
         if let Some(mut handles) = ui.borrow_mut().take() {
@@ -194,6 +245,15 @@ impl IApplicationOverrides_Impl for App {
         let initial_state = self.store.snapshot();
         let initial_style = MicaStyle::from_alt_flag(initial_state.preferences.mica_alt);
 
+        // Apply the themed palette before any brush is created: the effective mode comes
+        // from the user's preference combined with the system mode tracked in theme.rs.
+        let initial_light = match initial_state.preferences.theme {
+            ThemePreference::System => crate::theme::system_is_light(),
+            ThemePreference::Light => true,
+            ThemePreference::Dark => false,
+        };
+        crate::theme::set_effective_light(initial_light);
+
         let window = Window::new()?;
         let _ = window.SetTitle(&h("StremioRS"));
         let _ = window.SetExtendsContentIntoTitleBar(true);
@@ -215,6 +275,7 @@ impl IApplicationOverrides_Impl for App {
         let (
             root,
             title_bar,
+            top_bar_border,
             rail_host,
             rail_stack,
             rail_settings_host,
@@ -224,16 +285,22 @@ impl IApplicationOverrides_Impl for App {
             error_bar,
             status_text,
             search_box,
+            codec_warning_btn,
             dispatcher_queue,
         ) = build_shell(&window, backdrop.is_some(), &self.store)?;
+        root.SetRequestedTheme(requested_theme(initial_state.preferences.theme))?;
         window.SetContent(&root)?;
         let _ = window.SetTitleBar(&title_bar);
 
         let handles = UiHandles {
             window: window.clone(),
             dispatcher_queue: dispatcher_queue.clone(),
-            app_window,
+            app_window: app_window.clone(),
             backdrop,
+            root: root.clone(),
+            title_bar,
+            top_bar_border,
+            last_theme_rev: crate::theme::rev(),
             rail_host,
             rail_stack,
             rail_settings_host,
@@ -243,11 +310,31 @@ impl IApplicationOverrides_Impl for App {
             error_bar,
             status_text,
             search_box,
+            codec_warning_btn,
             store: Arc::clone(&self.store),
             last_rendered_rev: 0,
         };
         wire_search(&handles)?;
         UI.with(|ui| *ui.borrow_mut() = Some(handles));
+
+        // Follow Windows system theme + accent changes at runtime. The handler re-reads
+        // UISettings and re-renders on the UI thread; render_state applies the new palette.
+        if let Some(settings) = crate::theme::ui_settings() {
+            let dq = dispatcher_queue.clone();
+            let settings_handler = TypedEventHandler::<
+                windows::UI::ViewManagement::UISettings,
+                IInspectable,
+            >::new(move |_s, _a| {
+                crate::theme::refresh_from_system();
+                let _ = dq.TryEnqueue(&DispatcherQueueHandler::new(move || {
+                    force_rerender_current_page();
+                    Ok(())
+                }));
+                Ok(())
+            });
+            let _ = settings.ColorValuesChanged(&settings_handler);
+            UI_SETTINGS.with(|slot| *slot.borrow_mut() = Some(settings));
+        }
 
         let store_close = Arc::clone(&self.store);
         let closed_handler =
@@ -258,6 +345,7 @@ impl IApplicationOverrides_Impl for App {
                             if let Some(size) = current_window_size(app_win) {
                                 store_close.dispatch(AppAction::UpdatePreferences {
                                     mica_alt: None,
+                                    theme: None,
                                     streaming_server_url: None,
                                     window_size: Some(size),
                                 });
@@ -269,6 +357,36 @@ impl IApplicationOverrides_Impl for App {
                 Ok(())
             });
         let _ = window.Closed(&closed_handler);
+
+        // Track AppWindow presenter changes so fullscreen chrome hiding stays in sync
+        // even when the user triggers fullscreen via Win+Shift+Enter or the title bar.
+        if let Some(ref app_win) = app_window {
+            let dq_fs = dispatcher_queue.clone();
+            let changed_handler = TypedEventHandler::<
+                AppWindow,
+                windows_app::Microsoft::UI::Windowing::AppWindowChangedEventArgs,
+            >::new(move |sender, args| {
+                if let (Some(sender), Some(args)) = (sender, args) {
+                    if args.DidPresenterChange().unwrap_or(false) {
+                        let is_fs = sender
+                                    .Presenter()
+                                    .ok()
+                                    .and_then(|p| p.Kind().ok())
+                                    .map(|k| {
+                                        k == windows_app::Microsoft::UI::Windowing::AppWindowPresenterKind::FullScreen
+                                    })
+                                    .unwrap_or(false);
+                        IS_FULLSCREEN.store(is_fs, Ordering::SeqCst);
+                        let _ = dq_fs.TryEnqueue(&DispatcherQueueHandler::new(move || {
+                            force_rerender_current_page();
+                            Ok(())
+                        }));
+                    }
+                }
+                Ok(())
+            });
+            let _ = app_win.Changed(&changed_handler);
+        }
 
         let store = Arc::clone(&self.store);
         let dq = dispatcher_queue.clone();
@@ -318,6 +436,7 @@ fn build_shell(
     mxc::Grid,
     mxc::Grid,
     mxc::Border,
+    mxc::Border,
     mxc::StackPanel,
     mxc::Grid,
     mxc::Button,
@@ -326,10 +445,12 @@ fn build_shell(
     mxc::InfoBar,
     mxc::TextBlock,
     mxc::AutoSuggestBox,
+    mxc::Button,
     DispatcherQueue,
 )> {
     let root = mxc::Grid::new()?;
-    root.SetRequestedTheme(mux::ElementTheme::Dark)?;
+    // RequestedTheme is applied by OnLaunched from the user's preference; built-in
+    // controls then follow it while custom brushes go through map_color.
     let root_bg = if has_mica {
         SURFACE_TRANSPARENT
     } else {
@@ -400,6 +521,7 @@ fn build_shell(
         emblem_btn.SetContent(&logo_img)?;
     } else {
         emblem_btn.SetBackground(&solid_brush(STREMIO_PURPLE)?)?;
+        emblem_btn.SetForeground(&solid_brush(TEXT_ON_ACCENT)?)?;
         let emblem_icon = mxc::SymbolIcon::CreateInstanceWithSymbol(mxc::Symbol::Play)?;
         emblem_btn.SetContent(&emblem_icon)?;
     }
@@ -475,6 +597,51 @@ fn build_shell(
     status_text.SetMaxLines(1)?;
     status_text.SetTextTrimming(mux::TextTrimming::CharacterEllipsis)?;
     right_actions.Children()?.Append(&status_text)?;
+
+    // Persistent HEVC / Dolby codec warning button — visible whenever required Microsoft
+    // Store extensions are missing. Clicking opens the Store page or codec settings.
+    let codec_warning_btn = mxc::Button::new()?;
+    codec_warning_btn.SetWidth(34.0)?;
+    codec_warning_btn.SetHeight(34.0)?;
+    codec_warning_btn.SetPadding(mux::Thickness {
+        Left: 0.0,
+        Top: 0.0,
+        Right: 0.0,
+        Bottom: 0.0,
+    })?;
+    codec_warning_btn.SetCornerRadius(corner_radius(8.0))?;
+    codec_warning_btn.SetBackground(&solid_brush(WARNING_ACCENT)?)?;
+    codec_warning_btn.SetBorderThickness(mux::Thickness {
+        Left: 0.0,
+        Top: 0.0,
+        Right: 0.0,
+        Bottom: 0.0,
+    })?;
+    codec_warning_btn.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+    if let Ok(warn_icon) = mxc::SymbolIcon::CreateInstanceWithSymbol(mxc::Symbol::Important) {
+        let _ = warn_icon.SetForeground(&solid_brush(WARNING_TEXT_DARK)?);
+        let _ = codec_warning_btn.SetContent(&warn_icon);
+    }
+    set_accessibility(
+        &codec_warning_btn,
+        "Missing HEVC codec — install from Microsoft Store",
+        "HEVC Video Extension missing! Click to install from Microsoft Store",
+    );
+    codec_warning_btn.SetVisibility(mux::Visibility::Collapsed)?;
+    let store_codec = Arc::clone(store);
+    let codec_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+        let codecs = player::codec_support();
+        if !codecs.hevc {
+            let _ = open_uri(player::MS_STORE_HEVC_URL);
+        } else if !codecs.dolby_audio() {
+            let _ = open_uri(player::MS_STORE_DOLBY_URL);
+        } else {
+            store_codec.dispatch(AppAction::SetView(View::Settings));
+        }
+        Ok(())
+    });
+    codec_warning_btn.Click(&codec_handler)?;
+    right_actions.Children()?.Append(&codec_warning_btn)?;
 
     let acct_btn = fluent_icon_button(
         mxc::Symbol::Contact,
@@ -614,6 +781,7 @@ fn build_shell(
     Ok((
         root,
         top_bar,
+        top_bar_border,
         rail_host,
         rail_stack,
         rail_settings_host,
@@ -623,6 +791,7 @@ fn build_shell(
         error_bar,
         status_text,
         search_box,
+        codec_warning_btn,
         dispatcher_queue,
     ))
 }
@@ -782,15 +951,74 @@ fn render_state(state: AppState) -> Result<()> {
             return Ok(());
         };
 
+        // Theme changes (preference edits or system light/dark + accent changes) require
+        // new brushes everywhere: update the effective mode, RequestedTheme, the Mica
+        // backdrop, and shell chrome brushes, then force a full page rebuild below.
+        let pref = state.preferences.theme;
+        let want_light = match pref {
+            ThemePreference::System => crate::theme::system_is_light(),
+            ThemePreference::Light => true,
+            ThemePreference::Dark => false,
+        };
+        let theme_rev = crate::theme::rev();
+        if theme_rev != handles.last_theme_rev || want_light != crate::theme::is_light() {
+            crate::theme::set_effective_light(want_light);
+            handles.last_theme_rev = crate::theme::rev();
+            let _ = handles.root.SetRequestedTheme(requested_theme(pref));
+            let _ = handles
+                .root
+                .SetBackground(&solid_brush(if handles.backdrop.is_some() {
+                    SURFACE_TRANSPARENT
+                } else {
+                    0xFF_0E_0D_16
+                })?);
+            let _ = handles
+                .top_bar_border
+                .SetBackground(&solid_brush(SURFACE_TOPBAR)?);
+            let _ = handles.status_text.SetForeground(&solid_brush(TEXT_MUTED)?);
+            if let Some(backdrop) = handles.backdrop.as_mut() {
+                backdrop.set_dark(!want_light, &handles.window);
+            }
+            handles.last_rendered_rev = state.content_rev.wrapping_sub(1);
+        }
+
         // Lightweight chrome updates (no page tree rebuild).
+        let is_fs = IS_FULLSCREEN.load(Ordering::SeqCst);
         let clean_status = single_line(&state.status);
         handles.status_text.SetText(&h(&clean_status))?;
-        let _ = handles.loading_bar.SetVisibility(if state.loading {
-            mux::Visibility::Visible
-        } else {
-            mux::Visibility::Collapsed
-        });
+        let _ = handles
+            .loading_bar
+            .SetVisibility(if state.loading && !is_fs {
+                mux::Visibility::Visible
+            } else {
+                mux::Visibility::Collapsed
+            });
         let _ = handles.back_btn.SetIsEnabled(state.can_go_back());
+
+        // Hide the entire main title bar in fullscreen and in the player view, where the
+        // player page supplies its own minimal Windows Media Player style chrome.
+        let hide_shell_chrome = is_fs || state.active_view == View::Player;
+        let _ = handles.top_bar_border.SetVisibility(if hide_shell_chrome {
+            mux::Visibility::Collapsed
+        } else {
+            mux::Visibility::Visible
+        });
+
+        // Restore the shell drag region when leaving the player view.
+        if state.active_view != View::Player && PLAYER_TITLEBAR_ACTIVE.swap(false, Ordering::SeqCst)
+        {
+            let _ = handles.window.SetTitleBar(&handles.title_bar);
+        }
+
+        // Show/hide the persistent top-bar codec warning button based on installed codecs.
+        let codecs = player::codec_support();
+        let _ = handles.codec_warning_btn.SetVisibility(
+            if codecs.missing_required_codecs() && !is_fs {
+                mux::Visibility::Visible
+            } else {
+                mux::Visibility::Collapsed
+            },
+        );
 
         if let Some(err) = &state.error {
             let _ = handles.error_bar.SetMessage(&h(err));
@@ -810,10 +1038,10 @@ fn render_state(state: AppState) -> Result<()> {
             player::shutdown();
         }
 
-        // Hide left icon rail during immersive cinema playback, matching default Stremio.
+        // Hide left icon rail during immersive cinema playback or fullscreen.
         let _ = handles
             .rail_host
-            .SetVisibility(if state.active_view == View::Player {
+            .SetVisibility(if state.active_view == View::Player || is_fs {
                 mux::Visibility::Collapsed
             } else {
                 mux::Visibility::Visible
@@ -849,7 +1077,8 @@ fn render_state(state: AppState) -> Result<()> {
             View::Detail => build_detail_page(&state, &handles.store)?,
             View::Player => {
                 let dq = handles.dispatcher_queue.clone();
-                build_player_page(&state, &handles.store, dq)?
+                let parent_hwnd = crate::mica::window_hwnd(&handles.window);
+                build_player_page(&state, &handles.store, dq, parent_hwnd)?
             }
             View::Settings => {
                 build_settings_page(&state, &handles.store, backdrop_label, backdrop_style)?
@@ -896,8 +1125,11 @@ fn build_board_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIEl
     })?;
 
     // Prominent Windows 11 codec setup banner whenever HEVC or Dolby Audio extensions are missing.
+    // When HEVC is missing the banner is non-dismissible; Dolby-only warnings can be dismissed.
     let codecs = player::codec_support();
-    if codecs.missing_required_codecs() && !BOARD_CODEC_BANNER_DISMISSED.load(Ordering::Relaxed) {
+    let show_codec_banner = codecs.missing_required_codecs()
+        && (!codecs.hevc || !BOARD_CODEC_BANNER_DISMISSED.load(Ordering::Relaxed));
+    if show_codec_banner {
         stack
             .Children()?
             .Append(&build_board_codec_warning_banner(&codecs, store)?)?;
@@ -2400,14 +2632,17 @@ fn build_player_page(
     state: &AppState,
     store: &Arc<AppStore>,
     dispatcher_queue: DispatcherQueue,
+    parent_hwnd: Option<windows::Win32::Foundation::HWND>,
 ) -> Result<mux::UIElement> {
     let root = mxc::Grid::new()?;
     root.SetBackground(&solid_brush(0xFF_00_00_00)?)?;
+    let is_fs = IS_FULLSCREEN.load(Ordering::SeqCst);
     let prows = root.RowDefinitions()?;
+    // In fullscreen, collapse the player top bar and control deck so video fills everything.
     for (val, unit) in [
-        (54.0, mux::GridUnitType::Pixel),
+        (if is_fs { 0.0 } else { 54.0 }, mux::GridUnitType::Pixel),
         (1.0, mux::GridUnitType::Star),
-        (112.0, mux::GridUnitType::Pixel),
+        (if is_fs { 0.0 } else { 112.0 }, mux::GridUnitType::Pixel),
     ] {
         let rd = mxc::RowDefinition::new()?;
         rd.SetHeight(mux::GridLength {
@@ -2433,29 +2668,24 @@ fn build_player_page(
         .map(|s| format!("{} {}", s.display_title(), s.display_subtitle()))
         .unwrap_or_default();
 
-    // 1. Row 1: Pure #000000 cinema stage with SwapChainPanel, WinUI 3 subtitle pill, and codec banner
+    // 1. Row 1: Pure #000000 cinema stage. libmpv renders into a child HWND positioned
+    // exactly over this stage (synced via TransformToVisual on layout/resize/fullscreen).
+    // Subtitles render natively inside libmpv via libass — no WinUI overlay required.
     let video_stage = mxc::Grid::new()?;
     video_stage.SetBackground(&solid_brush(0xFF_00_00_00)?)?;
     mxc::Grid::SetRow(&video_stage, 1)?;
 
-    let playback_panel = mxc::SwapChainPanel::new()?;
-    playback_panel.SetHorizontalAlignment(mux::HorizontalAlignment::Center)?;
-    playback_panel.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
-    let init_w = (state.preferences.window_width as f64).max(960.0);
-    let init_h = ((state.preferences.window_height as f64) - 223.0).max(360.0);
-    let (fit_w, fit_h) = fit_aspect_16_9(init_w, init_h);
-    let _ = playback_panel.SetWidth(fit_w);
-    let _ = playback_panel.SetHeight(fit_h);
-    video_stage.Children()?.Append(&playback_panel)?;
-
     let double_tap_handler = DoubleTappedEventHandler::new(move |_sender, _args| {
-        UI.with(|ui| {
+        let now_fs = UI.with(|ui| {
             if let Some(handles) = ui.borrow().as_ref() {
                 if let Some(app_win) = handles.app_window.as_ref() {
-                    let _ = toggle_fullscreen(app_win);
+                    return toggle_fullscreen(app_win);
                 }
             }
+            false
         });
+        IS_FULLSCREEN.store(now_fs, Ordering::SeqCst);
+        force_rerender_current_page();
         Ok(())
     });
     let _ = video_stage.DoubleTapped(&double_tap_handler);
@@ -2475,93 +2705,54 @@ fn build_player_page(
         state.resume_position_seconds(&meta.id, state.selected_video_id.as_deref())
     });
 
+    let mut player_ok = false;
     if let Some(ref play_url) = embedded_url {
-        if let Err(err) = player::attach_and_play(
-            &playback_panel,
-            play_url,
-            title_str,
-            &stream_hint,
-            poster,
-            resume_seconds,
-        ) {
-            tracing::warn!("Media player fallback to cleared surface: {err}");
-            let _ = crate::dx12::attach(&playback_panel);
-        } else {
-            let stage_size_handler = mux::SizeChangedEventHandler::new(move |_sender, args| {
-                if let Some(args) = args {
-                    if let Ok(sz) = args.NewSize() {
-                        let (fw, fh) = fit_aspect_16_9(sz.Width as f64, sz.Height as f64);
-                        PLAYER_UI.with(|slot| {
-                            if let Some(ui) = slot.borrow().as_ref() {
-                                let _ = ui.playback_panel.SetWidth(fw);
-                                let _ = ui.playback_panel.SetHeight(fh);
-                                let sx = ui.playback_panel.CompositionScaleX().unwrap_or(1.0);
-                                let sy = ui.playback_panel.CompositionScaleY().unwrap_or(1.0);
-                                player::update_viewport(fw, fh, sx, sy);
-                            }
-                        });
-                    }
+        if let Some(hwnd) = parent_hwnd {
+            match player::attach_and_play(
+                hwnd,
+                play_url,
+                title_str,
+                &stream_hint,
+                poster,
+                resume_seconds,
+            ) {
+                Ok(()) => player_ok = true,
+                Err(err) => {
+                    tracing::warn!("libmpv playback unavailable: {err}");
                 }
-                Ok(())
-            });
-            let _ = video_stage.SizeChanged(&stage_size_handler);
-
-            // Follow Microsoft Learn's SwapChainPanel DPI checklist: respond to monitor DPI changes.
-            let scale_handler = TypedEventHandler::<mxc::SwapChainPanel, IInspectable>::new(
-                move |sender, _args| {
-                    if let Some(panel) = sender {
-                        let w = panel.ActualWidth().unwrap_or(0.0);
-                        let h = panel.ActualHeight().unwrap_or(0.0);
-                        let sx = panel.CompositionScaleX().unwrap_or(1.0);
-                        let sy = panel.CompositionScaleY().unwrap_or(1.0);
-                        player::update_viewport(w, h, sx, sy);
-                    }
-                    Ok(())
-                },
-            );
-            let _ = playback_panel.CompositionScaleChanged(&scale_handler);
-
-            let sx = playback_panel.CompositionScaleX().unwrap_or(1.0);
-            let sy = playback_panel.CompositionScaleY().unwrap_or(1.0);
-            player::update_viewport(fit_w, fit_h, sx, sy);
+            }
         }
-    } else {
-        let _ = crate::dx12::attach(&playback_panel);
     }
 
-    // Native WinUI 3 subtitle overlay rendered crisply above the hardware-accelerated video surface.
-    let subtitle_pill = mxc::Border::new()?;
-    subtitle_pill.SetBackground(&solid_brush(SUBTITLE_PILL_BG)?)?;
-    subtitle_pill.SetCornerRadius(corner_radius(8.0))?;
-    subtitle_pill.SetPadding(mux::Thickness {
-        Left: 18.0,
-        Top: 8.0,
-        Right: 18.0,
-        Bottom: 8.0,
-    })?;
-    subtitle_pill.SetMargin(mux::Thickness {
-        Left: 48.0,
-        Top: 0.0,
-        Right: 48.0,
-        Bottom: 22.0,
-    })?;
-    subtitle_pill.SetHorizontalAlignment(mux::HorizontalAlignment::Center)?;
-    subtitle_pill.SetVerticalAlignment(mux::VerticalAlignment::Bottom)?;
-    subtitle_pill.SetMaxWidth(960.0)?;
-    let _ = subtitle_pill.SetIsHitTestVisible(false);
-    subtitle_pill.SetVisibility(mux::Visibility::Collapsed)?;
+    if !player_ok {
+        let msg = if embedded_url.is_some() {
+            "Playback engine unavailable — make sure libmpv-2.dll sits next to StremioRS.exe"
+        } else {
+            "This stream cannot be played internally — use the External Player button below"
+        };
+        let err_tb = styled_text(msg, 16.0, TEXT_SECONDARY, Some(FONT_SEMIBOLD))?;
+        let _ = err_tb.SetTextWrapping(mux::TextWrapping::WrapWholeWords);
+        err_tb.SetHorizontalAlignment(mux::HorizontalAlignment::Center)?;
+        err_tb.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+        err_tb.SetMaxWidth(560.0)?;
+        video_stage.Children()?.Append(&err_tb)?;
+    }
 
-    let subtitle_tb = styled_text("", 22.0, TEXT_PRIMARY, Some(FONT_SEMIBOLD))?;
-    subtitle_tb.SetTextWrapping(mux::TextWrapping::WrapWholeWords)?;
-    subtitle_tb.SetTextAlignment(mux::TextAlignment::Center)?;
-    subtitle_pill.SetChild(&subtitle_tb)?;
-    video_stage.Children()?.Append(&subtitle_pill)?;
+    // Sync the libmpv host HWND to the stage's absolute position within the window.
+    // Runs on Loaded (initial layout) and every SizeChanged (resize / fullscreen / DPI).
+    let stage_for_loaded = video_stage.clone();
+    let loaded_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+        sync_mpv_bounds(&stage_for_loaded);
+        Ok(())
+    });
+    let _ = video_stage.Loaded(&loaded_handler);
 
-    // Prominent live missing-codec warning overlay (HEVC / Dolby Audio / MediaFailed -> MS Store).
-    let initial_warning = player::current_stream_warning();
-    let (codec_warning_banner, codec_warning_title, codec_warning_body) =
-        build_player_codec_warning_banner(&initial_warning, launch_uri.as_deref())?;
-    video_stage.Children()?.Append(&codec_warning_banner)?;
+    let stage_for_size = video_stage.clone();
+    let stage_size_handler = mux::SizeChangedEventHandler::new(move |_sender, _args| {
+        sync_mpv_bounds(&stage_for_size);
+        Ok(())
+    });
+    let _ = video_stage.SizeChanged(&stage_size_handler);
 
     root.Children()?.Append(&video_stage)?;
 
@@ -2604,6 +2795,37 @@ fn build_player_page(
 
     top_bar.SetChild(&top_row)?;
     root.Children()?.Append(&top_bar)?;
+
+    // The player top bar becomes the window drag region while the player view is active
+    // (the shell title bar is hidden). Restored by render_state when leaving the player.
+    let top_bar_for_loaded = top_bar.clone();
+    let top_bar_loaded = mux::RoutedEventHandler::new(move |_s, _a| {
+        UI.with(|ui| {
+            let borrowed = ui.borrow();
+            if let Some(handles) = borrowed.as_ref() {
+                let _ = handles.window.SetTitleBar(&top_bar_for_loaded);
+                PLAYER_TITLEBAR_ACTIVE.store(true, Ordering::SeqCst);
+            }
+        });
+        Ok(())
+    });
+    let _ = top_bar.Loaded(&top_bar_loaded);
+
+    // Windows Media Player behavior: moving the mouse anywhere on the player page
+    // reveals auto-hidden chrome and resets the idle timer.
+    let pointer_handler = PointerEventHandler::new(move |_s, _a| {
+        PLAYER_UI.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            if let Some(ui) = guard.as_mut() {
+                ui.last_input = Instant::now();
+                if IS_FULLSCREEN.load(Ordering::SeqCst) && !ui.controls_visible {
+                    set_player_chrome(ui, true);
+                }
+            }
+        });
+        Ok(())
+    });
+    let _ = root.PointerMoved(&pointer_handler);
 
     // 3. Row 2: Full-width docked Windows 11 Media Player bottom control deck (fixed 112px height)
     let deck = mxc::Border::new()?;
@@ -2749,9 +2971,9 @@ fn build_player_page(
     center_row.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
     mxc::Grid::SetColumn(&center_row, 1)?;
 
-    let back10 = fluent_icon_button(
-        mxc::Symbol::Previous,
-        38.0,
+    let back10 = fluent_glyph_button(
+        '\u{ED3C}',
+        40.0,
         "Seek back 10 seconds",
         "Seek back 10s (Left)",
     )?;
@@ -2778,7 +3000,8 @@ fn build_player_page(
         Bottom: 0.0,
     })?;
     play_pause_btn.SetCornerRadius(corner_radius(21.0))?;
-    play_pause_btn.SetBackground(&solid_brush(STREMIO_PURPLE)?)?;
+    // Neutral Fluent fill like Windows 11 Media Player, not the Stremio brand accent.
+    play_pause_btn.SetBackground(&solid_brush(0x2A_FF_FF_FF)?)?;
     play_pause_btn.SetForeground(&solid_brush(TEXT_PRIMARY)?)?;
     play_pause_btn.SetBorderThickness(mux::Thickness {
         Left: 0.0,
@@ -2813,9 +3036,9 @@ fn build_player_page(
     play_pause_btn.Click(&play_handler)?;
     center_row.Children()?.Append(&play_pause_btn)?;
 
-    let fwd30 = fluent_icon_button(
-        mxc::Symbol::Next,
-        38.0,
+    let fwd30 = fluent_glyph_button(
+        '\u{ED3D}',
+        40.0,
         "Seek forward 30 seconds",
         "Seek forward 30s (Right)",
     )?;
@@ -2946,13 +3169,16 @@ fn build_player_page(
         Some(&root),
     );
     let fs_handler = mux::RoutedEventHandler::new(move |_s, _a| {
-        UI.with(|ui| {
+        let now_fs = UI.with(|ui| {
             if let Some(handles) = ui.borrow().as_ref() {
                 if let Some(app_win) = handles.app_window.as_ref() {
-                    let _ = toggle_fullscreen(app_win);
+                    return toggle_fullscreen(app_win);
                 }
             }
+            false
         });
+        IS_FULLSCREEN.store(now_fs, Ordering::SeqCst);
+        force_rerender_current_page();
         Ok(())
     });
     fs_btn.Click(&fs_handler)?;
@@ -2979,7 +3205,10 @@ fn build_player_page(
                     .map(exit_fullscreen_if_active)
                     .unwrap_or(false)
             });
-            if !exited_fs {
+            if exited_fs {
+                IS_FULLSCREEN.store(false, Ordering::SeqCst);
+                force_rerender_current_page();
+            } else {
                 flush_playback_progress();
                 PLAYER_UI.with(|slot| *slot.borrow_mut() = None);
                 player::shutdown();
@@ -2998,29 +3227,23 @@ fn build_player_page(
         }
     }
 
-    // Start low-overhead progress, subtitle & codec-warning poller.
+    // Start low-overhead progress poller (subtitles render natively inside libmpv).
     let poller_alive = Arc::new(AtomicBool::new(true));
     let alive_flag = Arc::clone(&poller_alive);
     let initial_synced = resume_seconds.unwrap_or(0.0).floor() as u64;
     PLAYER_UI.with(|slot| {
         *slot.borrow_mut() = Some(PlayerUiHandles {
-            playback_panel,
+            root_grid: root.clone(),
             seek_slider,
             elapsed_tb,
             duration_tb,
             play_pause_btn,
-            subtitle_pill,
-            subtitle_tb,
-            codec_warning_banner,
-            codec_warning_title,
-            codec_warning_body,
+            controls_visible: !is_fs,
+            last_input: Instant::now(),
             last_playing: Some(true),
             last_elapsed_sec: u64::MAX,
             last_duration_sec: 0,
             last_synced_sec: initial_synced,
-            last_subtitle_text: None,
-            last_warning: initial_warning,
-            warning_dismissed: false,
             active_meta: state.selected_meta.clone(),
             active_video_id: state.selected_video_id.clone(),
             store: Arc::clone(store),
@@ -3044,10 +3267,55 @@ fn build_player_page(
     Ok(root.cast()?)
 }
 
+/// Positions the libmpv video host HWND exactly over the player's video stage.
+/// Uses TransformToVisual so the bounds stay correct through window resizes, DPI
+/// changes, and fullscreen transitions (where the stage expands to the whole window).
+fn sync_mpv_bounds(stage: &mxc::Grid) {
+    UI.with(|ui| {
+        let borrowed = ui.borrow();
+        let Some(handles) = borrowed.as_ref() else {
+            return;
+        };
+        let Ok(content) = handles.window.Content() else {
+            return;
+        };
+        let Ok(transform) = stage.TransformToVisual(&content) else {
+            return;
+        };
+        let Ok(origin) = transform.TransformPoint(windows::Foundation::Point { X: 0.0, Y: 0.0 })
+        else {
+            return;
+        };
+        let w = stage.ActualWidth().unwrap_or(0.0);
+        let h = stage.ActualHeight().unwrap_or(0.0);
+        if w > 1.0 && h > 1.0 {
+            player::set_video_bounds(origin.X as f64, origin.Y as f64, w, h);
+        }
+    });
+}
+
+/// Collapses or restores the player top bar and control deck rows. Row changes resize
+/// the video stage, whose SizeChanged handler re-syncs the libmpv host HWND.
+fn set_player_chrome(ui: &mut PlayerUiHandles, visible: bool) {
+    if ui.controls_visible == visible {
+        return;
+    }
+    ui.controls_visible = visible;
+    let (h0, h2) = if visible { (54.0, 112.0) } else { (0.0, 0.0) };
+    if let Ok(rows) = ui.root_grid.RowDefinitions() {
+        for (idx, height) in [(0u32, h0), (2u32, h2)] {
+            if let Ok(row) = rows.GetAt(idx) {
+                let _ = row.SetHeight(mux::GridLength {
+                    Value: height,
+                    GridUnitType: mux::GridUnitType::Pixel,
+                });
+            }
+        }
+    }
+}
+
 fn tick_player_ui() {
     let progress = player::playback_progress();
-    let warning = player::current_stream_warning();
-    let subtitle = progress.and_then(|(pos, _, _)| player::current_subtitle_text(pos));
 
     PLAYER_UI.with(|slot| {
         let mut guard = slot.borrow_mut();
@@ -3055,40 +3323,35 @@ fn tick_player_ui() {
             return;
         };
 
-        if !ui.warning_dismissed && warning != ui.last_warning {
-            ui.last_warning = warning.clone();
-            if warning.is_active() {
-                let (title, body) = codec_warning_copy(&warning);
-                let _ = ui.codec_warning_title.SetText(&h(&title));
-                let _ = ui.codec_warning_body.SetText(&h(&body));
-                let _ = ui
-                    .codec_warning_banner
-                    .SetVisibility(mux::Visibility::Visible);
-            } else {
-                let _ = ui
-                    .codec_warning_banner
-                    .SetVisibility(mux::Visibility::Collapsed);
-            }
-        }
-
-        if subtitle != ui.last_subtitle_text {
-            ui.last_subtitle_text = subtitle.clone();
-            match subtitle {
-                Some(ref text) if !text.trim().is_empty() => {
-                    let _ = ui.subtitle_tb.SetText(&h(text));
-                    let _ = ui.subtitle_pill.SetVisibility(mux::Visibility::Visible);
-                }
-                _ => {
-                    let _ = ui.subtitle_pill.SetVisibility(mux::Visibility::Collapsed);
-                }
-            }
-        }
-
         let Some((pos, dur, is_playing)) = progress else {
             return;
         };
         let pos_sec = pos.max(0.0).floor() as u64;
         let dur_sec = dur.max(0.0).floor() as u64;
+
+        // One-shot pipeline diagnostics once the stream is actually decoding. Written to
+        // %LOCALAPPDATA%\StremioRS\playback-diagnostics.txt so hardware acceleration can
+        // be verified (hwdec-current should name a real decoder, not "no").
+        if dur_sec > 0 && ui.last_duration_sec == 0 {
+            if let Some(diag) = player::playback_diagnostics() {
+                tracing::info!("libmpv pipeline: {diag}");
+                if let Ok(dir) = std::env::var("LOCALAPPDATA") {
+                    let path = std::path::Path::new(&dir)
+                        .join("StremioRS")
+                        .join("playback-diagnostics.txt");
+                    let _ = std::fs::write(&path, format!("{diag}\n"));
+                }
+            }
+        }
+
+        // Windows Media Player behavior: in fullscreen, auto-hide chrome after 3s idle.
+        if IS_FULLSCREEN.load(Ordering::SeqCst)
+            && is_playing
+            && ui.controls_visible
+            && ui.last_input.elapsed() >= std::time::Duration::from_secs(3)
+        {
+            set_player_chrome(ui, false);
+        }
 
         SYNCING_SEEK.store(true, Ordering::SeqCst);
         if dur_sec > 0 && dur_sec != ui.last_duration_sec {
@@ -3251,46 +3514,6 @@ fn force_rerender_current_page() {
     }
 }
 
-fn codec_warning_copy(warning: &player::StreamCodecWarning) -> (String, String) {
-    if warning.missing_hevc && warning.missing_audio_codec {
-        (
-            "HEVC (H.265) Video & Dolby Audio Codecs Required".to_string(),
-            "This stream requires the Windows 11 HEVC Video Extension and Dolby Digital (AC-3 / E-AC-3) audio codec. Install HEVC from the Microsoft Store below, or choose an H.264 + AAC stream.".to_string(),
-        )
-    } else if warning.missing_hevc {
-        (
-            "HEVC (H.265) Video Extension Missing on Windows 11".to_string(),
-            "Windows 11 requires Microsoft's HEVC Video Extensions from the Microsoft Store to hardware-decode HEVC / 4K HDR streams. Install it below and restart playback.".to_string(),
-        )
-    } else if let Some(ref audio) = warning.unsupported_audio_codec {
-        (
-            format!("Unsupported Audio Track: {audio}"),
-            format!(
-                "Windows 11 24H2+ does not include a built-in {audio} decoder, so this track may play without sound. Install Dolby Audio from the Microsoft Store, switch to an AAC/Stereo track in the Audio menu, or open in an external player."
-            ),
-        )
-    } else if let Some(ref video) = warning.unsupported_video_codec {
-        (
-            format!("Unsupported Video Codec: {video}"),
-            format!(
-                "Windows Media Foundation cannot decode {video} on this PC yet. Install the matching Microsoft Store codec extension below or open in an external player."
-            ),
-        )
-    } else if let Some(ref err) = warning.error_message {
-        (
-            "Playback Failed — Required Windows 11 Codec May Be Missing".to_string(),
-            format!(
-                "{err} — Most 4K and 1080p streams need HEVC Video Extensions from the Microsoft Store."
-            ),
-        )
-    } else {
-        (
-            "Windows 11 Media Codec Required".to_string(),
-            "Install HEVC Video Extensions from the Microsoft Store for full 4K & HDR hardware playback.".to_string(),
-        )
-    }
-}
-
 fn build_board_codec_warning_banner(
     codecs: &player::CodecSupport,
     store: &Arc<AppStore>,
@@ -3299,57 +3522,59 @@ fn build_board_codec_warning_banner(
     outer.SetBackground(&solid_brush(WARNING_SURFACE)?)?;
     outer.SetBorderBrush(&solid_brush(WARNING_BORDER)?)?;
     outer.SetBorderThickness(mux::Thickness {
-        Left: 4.0,
-        Top: 1.0,
-        Right: 1.0,
-        Bottom: 1.0,
+        Left: 6.0,
+        Top: 2.0,
+        Right: 2.0,
+        Bottom: 2.0,
     })?;
-    outer.SetCornerRadius(corner_radius(10.0))?;
+    outer.SetCornerRadius(corner_radius(12.0))?;
     outer.SetPadding(mux::Thickness {
-        Left: 20.0,
-        Top: 16.0,
-        Right: 20.0,
-        Bottom: 16.0,
+        Left: 28.0,
+        Top: 22.0,
+        Right: 28.0,
+        Bottom: 22.0,
     })?;
     outer.SetMargin(mux::Thickness {
         Left: 0.0,
         Top: 0.0,
         Right: 0.0,
-        Bottom: 10.0,
+        Bottom: 16.0,
     })?;
 
     let stack = mxc::StackPanel::new()?;
-    stack.SetSpacing(10.0)?;
+    stack.SetSpacing(14.0)?;
 
     let heading_row = mxc::StackPanel::new()?;
     heading_row.SetOrientation(mxc::Orientation::Horizontal)?;
-    heading_row.SetSpacing(10.0)?;
+    heading_row.SetSpacing(14.0)?;
     heading_row.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
 
     let warn_icon = mxc::SymbolIcon::CreateInstanceWithSymbol(mxc::Symbol::Important)?;
     warn_icon.SetForeground(&solid_brush(WARNING_ACCENT)?)?;
+    let _ = warn_icon.SetWidth(28.0);
+    let _ = warn_icon.SetHeight(28.0);
     heading_row.Children()?.Append(&warn_icon)?;
 
     let heading_text = if !codecs.hevc && !codecs.dolby_audio() {
-        "Action Required: Install HEVC Video Extension & Dolby Audio from Microsoft Store"
+        "VIDEO WILL NOT PLAY — Install HEVC & Dolby Audio from Microsoft Store"
     } else if !codecs.hevc {
-        "Action Required: Install HEVC Video Extension from Microsoft Store"
+        "VIDEO WILL NOT PLAY — Install HEVC Video Extension from Microsoft Store"
     } else {
-        "Recommended: Install Dolby Audio Extension for 5.1 Surround Streams"
+        "NO SURROUND SOUND — Install Dolby Audio Extension from Microsoft Store"
     };
-    let heading_tb = styled_text(heading_text, 17.0, WARNING_ACCENT, Some(FONT_BOLD))?;
+    let heading_tb = styled_text(heading_text, 20.0, WARNING_ACCENT, Some(FONT_BOLD))?;
     heading_tb.SetTextWrapping(mux::TextWrapping::WrapWholeWords)?;
     heading_row.Children()?.Append(&heading_tb)?;
     stack.Children()?.Append(&heading_row)?;
 
     let body_text = if !codecs.hevc && !codecs.dolby_audio() {
-        "Windows 11 does not include HEVC (H.265) or Dolby Digital (AC-3 / E-AC-3) codecs out of the box. Install HEVC Video Extensions from the Microsoft Store so 4K, HDR, and modern 1080p streams play smoothly with native Windows 11 hardware acceleration."
+        "Windows 11 does NOT include HEVC (H.265) or Dolby Digital codecs. The vast majority of 4K, HDR, and modern 1080p streams on Stremio use HEVC and will NOT play until you install Microsoft's free HEVC Video Extensions from the Microsoft Store. Dolby 5.1 surround audio also needs a separate free extension on Windows 11 24H2+. Installation takes under a minute."
     } else if !codecs.hevc {
-        "HEVC Video Extensions are not installed on this PC. Most 4K HDR and modern 1080p Stremio streams use HEVC (H.265) and will fail to play until you install Microsoft's HEVC extension from the Microsoft Store."
+        "The HEVC (H.265) codec is NOT installed on this PC. Most 4K HDR and modern 1080p Stremio streams use HEVC and WILL NOT PLAY without it. Install Microsoft's free HEVC Video Extensions from the Microsoft Store — it takes under a minute and unlocks all 4K/HDR content."
     } else {
-        "Windows 11 24H2+ removed built-in Dolby Digital (AC-3 / E-AC-3) decoding. Streams with 5.1 Dolby audio may play without sound unless you install Dolby Audio or pick an AAC / Stereo track."
+        "Windows 11 24H2+ removed built-in Dolby Digital (AC-3/E-AC-3) decoding. Streams with 5.1 surround sound will play WITHOUT AUDIO until you install the free Dolby Audio extension from the Microsoft Store, or switch to an AAC/Stereo track."
     };
-    let body_tb = styled_text(body_text, 13.5, TEXT_PRIMARY, None)?;
+    let body_tb = styled_text(body_text, 15.0, TEXT_PRIMARY, None)?;
     body_tb.SetTextWrapping(mux::TextWrapping::WrapWholeWords)?;
     stack.Children()?.Append(&body_tb)?;
 
@@ -3411,165 +3636,31 @@ fn build_board_codec_warning_banner(
     settings_btn.Click(&settings_handler)?;
     actions.Children()?.Append(&settings_btn)?;
 
-    let dismiss_btn = mxc::Button::new()?;
-    dismiss_btn.SetContent(&text_content("Dismiss")?)?;
-    dismiss_btn.SetBackground(&solid_brush(SURFACE_TRANSPARENT)?)?;
-    dismiss_btn.SetBorderThickness(mux::Thickness {
-        Left: 0.0,
-        Top: 0.0,
-        Right: 0.0,
-        Bottom: 0.0,
-    })?;
-    dismiss_btn.SetForeground(&solid_brush(TEXT_SECONDARY)?)?;
-    let dismiss_handler = mux::RoutedEventHandler::new(move |_s, _a| {
-        BOARD_CODEC_BANNER_DISMISSED.store(true, Ordering::SeqCst);
-        force_rerender_current_page();
-        Ok(())
-    });
-    dismiss_btn.Click(&dismiss_handler)?;
-    actions.Children()?.Append(&dismiss_btn)?;
+    // Only allow dismissing when HEVC is installed (Dolby-only warning is less critical).
+    // When HEVC is missing the banner stays until the codec is installed.
+    if codecs.hevc {
+        let dismiss_btn = mxc::Button::new()?;
+        dismiss_btn.SetContent(&text_content("Dismiss")?)?;
+        dismiss_btn.SetBackground(&solid_brush(SURFACE_TRANSPARENT)?)?;
+        dismiss_btn.SetBorderThickness(mux::Thickness {
+            Left: 0.0,
+            Top: 0.0,
+            Right: 0.0,
+            Bottom: 0.0,
+        })?;
+        dismiss_btn.SetForeground(&solid_brush(TEXT_SECONDARY)?)?;
+        let dismiss_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+            BOARD_CODEC_BANNER_DISMISSED.store(true, Ordering::SeqCst);
+            force_rerender_current_page();
+            Ok(())
+        });
+        dismiss_btn.Click(&dismiss_handler)?;
+        actions.Children()?.Append(&dismiss_btn)?;
+    }
 
     stack.Children()?.Append(&actions)?;
     outer.SetChild(&stack)?;
     Ok(outer.cast()?)
-}
-
-fn build_player_codec_warning_banner(
-    initial: &player::StreamCodecWarning,
-    launch_uri: Option<&str>,
-) -> Result<(mxc::Border, mxc::TextBlock, mxc::TextBlock)> {
-    let banner = mxc::Border::new()?;
-    banner.SetBackground(&solid_brush(WARNING_SURFACE)?)?;
-    banner.SetBorderBrush(&solid_brush(WARNING_BORDER)?)?;
-    banner.SetBorderThickness(mux::Thickness {
-        Left: 4.0,
-        Top: 1.0,
-        Right: 1.0,
-        Bottom: 1.0,
-    })?;
-    banner.SetCornerRadius(corner_radius(10.0))?;
-    banner.SetPadding(mux::Thickness {
-        Left: 20.0,
-        Top: 14.0,
-        Right: 20.0,
-        Bottom: 14.0,
-    })?;
-    banner.SetMargin(mux::Thickness {
-        Left: 24.0,
-        Top: 14.0,
-        Right: 24.0,
-        Bottom: 0.0,
-    })?;
-    banner.SetMaxWidth(820.0)?;
-    banner.SetHorizontalAlignment(mux::HorizontalAlignment::Center)?;
-    banner.SetVerticalAlignment(mux::VerticalAlignment::Top)?;
-    banner.SetVisibility(if initial.is_active() {
-        mux::Visibility::Visible
-    } else {
-        mux::Visibility::Collapsed
-    })?;
-
-    let stack = mxc::StackPanel::new()?;
-    stack.SetSpacing(8.0)?;
-
-    let (title_text, body_text) = codec_warning_copy(initial);
-
-    let header_row = mxc::StackPanel::new()?;
-    header_row.SetOrientation(mxc::Orientation::Horizontal)?;
-    header_row.SetSpacing(10.0)?;
-    header_row.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
-
-    let icon = mxc::SymbolIcon::CreateInstanceWithSymbol(mxc::Symbol::Important)?;
-    icon.SetForeground(&solid_brush(WARNING_ACCENT)?)?;
-    header_row.Children()?.Append(&icon)?;
-
-    let title_tb = styled_text(&title_text, 16.0, WARNING_ACCENT, Some(FONT_BOLD))?;
-    title_tb.SetTextWrapping(mux::TextWrapping::WrapWholeWords)?;
-    header_row.Children()?.Append(&title_tb)?;
-    stack.Children()?.Append(&header_row)?;
-
-    let body_tb = styled_text(&body_text, 13.0, TEXT_PRIMARY, None)?;
-    body_tb.SetTextWrapping(mux::TextWrapping::WrapWholeWords)?;
-    stack.Children()?.Append(&body_tb)?;
-
-    let actions = mxc::StackPanel::new()?;
-    actions.SetOrientation(mxc::Orientation::Horizontal)?;
-    actions.SetSpacing(8.0)?;
-    actions.SetMargin(mux::Thickness {
-        Left: 0.0,
-        Top: 4.0,
-        Right: 0.0,
-        Bottom: 0.0,
-    })?;
-
-    let hevc_btn = warning_accent_button("Install HEVC (MS Store)")?;
-    let hevc_handler = mux::RoutedEventHandler::new(move |_s, _a| {
-        let _ = open_uri(player::MS_STORE_HEVC_URL);
-        Ok(())
-    });
-    hevc_btn.Click(&hevc_handler)?;
-    actions.Children()?.Append(&hevc_btn)?;
-
-    let oem_btn = mxc::Button::new()?;
-    oem_btn.SetContent(&text_content("HEVC (OEM)")?)?;
-    oem_btn.SetCornerRadius(corner_radius(6.0))?;
-    let oem_handler = mux::RoutedEventHandler::new(move |_s, _a| {
-        let _ = open_uri(player::MS_STORE_HEVC_OEM_URL);
-        Ok(())
-    });
-    oem_btn.Click(&oem_handler)?;
-    actions.Children()?.Append(&oem_btn)?;
-
-    let dolby_btn = mxc::Button::new()?;
-    dolby_btn.SetContent(&text_content("Dolby Audio (MS Store)")?)?;
-    dolby_btn.SetCornerRadius(corner_radius(6.0))?;
-    let dolby_handler = mux::RoutedEventHandler::new(move |_s, _a| {
-        let _ = open_uri(player::MS_STORE_DOLBY_URL);
-        Ok(())
-    });
-    dolby_btn.Click(&dolby_handler)?;
-    actions.Children()?.Append(&dolby_btn)?;
-
-    if let Some(uri) = launch_uri {
-        let ext_btn = mxc::Button::new()?;
-        ext_btn.SetContent(&text_content("External Player")?)?;
-        ext_btn.SetCornerRadius(corner_radius(6.0))?;
-        let uri_owned = uri.to_string();
-        let ext_handler = mux::RoutedEventHandler::new(move |_s, _a| {
-            let _ = open_uri(&uri_owned);
-            Ok(())
-        });
-        ext_btn.Click(&ext_handler)?;
-        actions.Children()?.Append(&ext_btn)?;
-    }
-
-    let dismiss_btn = mxc::Button::new()?;
-    dismiss_btn.SetContent(&text_content("Dismiss")?)?;
-    dismiss_btn.SetBackground(&solid_brush(SURFACE_TRANSPARENT)?)?;
-    dismiss_btn.SetBorderThickness(mux::Thickness {
-        Left: 0.0,
-        Top: 0.0,
-        Right: 0.0,
-        Bottom: 0.0,
-    })?;
-    dismiss_btn.SetForeground(&solid_brush(TEXT_SECONDARY)?)?;
-    let dismiss_handler = mux::RoutedEventHandler::new(move |_s, _a| {
-        PLAYER_UI.with(|slot| {
-            if let Some(ui) = slot.borrow_mut().as_mut() {
-                ui.warning_dismissed = true;
-                let _ = ui
-                    .codec_warning_banner
-                    .SetVisibility(mux::Visibility::Collapsed);
-            }
-        });
-        Ok(())
-    });
-    dismiss_btn.Click(&dismiss_handler)?;
-    actions.Children()?.Append(&dismiss_btn)?;
-
-    stack.Children()?.Append(&actions)?;
-    banner.SetChild(&stack)?;
-    Ok((banner, title_tb, body_tb))
 }
 
 fn build_settings_codecs_card() -> Result<mux::UIElement> {
@@ -3588,22 +3679,16 @@ fn build_settings_codecs_card() -> Result<mux::UIElement> {
     title_row.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
     title_row
         .Children()?
-        .Append(&section_title("Windows 11 Media Codecs")?)?;
-    if codecs.missing_required_codecs() {
-        title_row.Children()?.Append(&account_badge(
-            "Action Required",
-            STATUS_WARN_BG,
-            WARNING_ACCENT,
-        )?)?;
-    } else {
-        title_row
-            .Children()?
-            .Append(&account_badge("All Ready", STATUS_OK_BG, TEXT_PRIMARY)?)?;
-    }
+        .Append(&section_title("Playback Engine")?)?;
+    title_row.Children()?.Append(&account_badge(
+        "libmpv — All Codecs Built In",
+        STATUS_OK_BG,
+        TEXT_PRIMARY,
+    )?)?;
     stack.Children()?.Append(&title_row)?;
 
     stack.Children()?.Append(&muted_text(
-        "StremioRS uses native Windows 11 hardware-accelerated playback via Windows Media Foundation. Install these official Microsoft Store extensions for full 4K HEVC, HDR, AV1, and Dolby surround support.",
+        "StremioRS plays video through libmpv (ffmpeg) with WASAPI audio and D3D11 hardware acceleration. Every codec — HEVC, AV1, HDR, Dolby TrueHD, DTS, AC-3/E-AC-3, Atmos, AAC, Opus, FLAC — is decoded internally, so no Microsoft Store codec extensions are required. The system extensions below are listed for reference only.",
     )?)?;
 
     stack.Children()?.Append(&build_codec_status_row(
@@ -3764,16 +3849,16 @@ fn warning_accent_button(label: &str) -> Result<mxc::Button> {
     let btn = mxc::Button::new()?;
     btn.SetContent(&styled_text(
         label,
-        13.0,
+        15.0,
         WARNING_TEXT_DARK,
-        Some(FONT_SEMIBOLD),
+        Some(FONT_BOLD),
     )?)?;
-    btn.SetCornerRadius(corner_radius(6.0))?;
+    btn.SetCornerRadius(corner_radius(8.0))?;
     btn.SetPadding(mux::Thickness {
-        Left: 14.0,
-        Top: 7.0,
-        Right: 14.0,
-        Bottom: 7.0,
+        Left: 22.0,
+        Top: 12.0,
+        Right: 22.0,
+        Bottom: 12.0,
     })?;
     btn.SetBackground(&solid_brush(WARNING_ACCENT)?)?;
     btn.SetBorderThickness(mux::Thickness {
@@ -3823,14 +3908,6 @@ fn load_local_logo_image(size: f64) -> Option<mxc::Image> {
         }
     }
     None
-}
-
-fn fit_aspect_16_9(avail_w: f64, avail_h: f64) -> (f64, f64) {
-    let w = avail_w.max(320.0);
-    let h = avail_h.max(180.0);
-    let target_w = w.min(h * (16.0 / 9.0));
-    let target_h = target_w * (9.0 / 16.0);
-    (target_w.round(), target_h.round())
 }
 
 fn set_accessibility<T: Interface>(element: &T, name: &str, tooltip: &str) {
@@ -3888,6 +3965,40 @@ fn fluent_icon_button(
     })?;
     set_accessibility(&btn, name, tooltip);
     btn.SetContent(&mxc::SymbolIcon::CreateInstanceWithSymbol(symbol)?)?;
+    Ok(btn)
+}
+
+/// Borderless icon button using a Segoe Fluent Icons glyph (verified against the
+/// system font). Used for transport icons that have no `Symbol` enum equivalent,
+/// e.g. SkipBack10 (U+ED3C) and SkipForward30 (U+ED3D) from Windows Media Player.
+fn fluent_glyph_button(glyph: char, size: f64, name: &str, tooltip: &str) -> Result<mxc::Button> {
+    let btn = mxc::Button::new()?;
+    btn.SetWidth(size)?;
+    btn.SetHeight(size)?;
+    btn.SetPadding(mux::Thickness {
+        Left: 0.0,
+        Top: 0.0,
+        Right: 0.0,
+        Bottom: 0.0,
+    })?;
+    btn.SetCornerRadius(corner_radius(6.0))?;
+    btn.SetBackground(&solid_brush(SURFACE_TRANSPARENT)?)?;
+    btn.SetBorderThickness(mux::Thickness {
+        Left: 0.0,
+        Top: 0.0,
+        Right: 0.0,
+        Bottom: 0.0,
+    })?;
+    set_accessibility(&btn, name, tooltip);
+    let icon = mxc::FontIcon::new()?;
+    icon.SetFontFamily(&mxm::FontFamily::CreateInstanceWithName(&h(
+        "Segoe Fluent Icons",
+    ))?)?;
+    let glyph_str = glyph.to_string();
+    icon.SetGlyph(&h(&glyph_str))?;
+    icon.SetFontSize(size * 0.58)?;
+    icon.SetForeground(&solid_brush(TEXT_PRIMARY)?)?;
+    btn.SetContent(&icon)?;
     Ok(btn)
 }
 
@@ -4272,6 +4383,7 @@ fn build_settings_page(
             });
             store_pref.dispatch(AppAction::UpdatePreferences {
                 mica_alt: Some(is_alt),
+                theme: None,
                 streaming_server_url: None,
                 window_size: None,
             });
@@ -4281,6 +4393,47 @@ fn build_settings_page(
         mica_row.Children()?.Append(&btn)?;
     }
     mica_stack.Children()?.Append(&mica_row)?;
+
+    // Theme: follow Windows or force light/dark. Accent color always follows Windows.
+    let theme_label = mxc::StackPanel::new()?;
+    theme_label.SetOrientation(mxc::Orientation::Horizontal)?;
+    theme_label.SetSpacing(8.0)?;
+    theme_label.Children()?.Append(&styled_text(
+        "Theme",
+        13.0,
+        TEXT_SECONDARY,
+        Some(FONT_SEMIBOLD),
+    )?)?;
+    mica_stack.Children()?.Append(&theme_label)?;
+
+    let theme_row = mxc::StackPanel::new()?;
+    theme_row.SetOrientation(mxc::Orientation::Horizontal)?;
+    theme_row.SetSpacing(8.0)?;
+    let current_theme = state.preferences.theme;
+    for (pref, label) in [
+        (ThemePreference::System, "System"),
+        (ThemePreference::Light, "Light"),
+        (ThemePreference::Dark, "Dark"),
+    ] {
+        let btn = filter_chip(label, current_theme == pref)?;
+        let store_theme = Arc::clone(store);
+        let handler = mux::RoutedEventHandler::new(move |_s, _a| {
+            store_theme.dispatch(AppAction::UpdatePreferences {
+                mica_alt: None,
+                theme: Some(pref),
+                streaming_server_url: None,
+                window_size: None,
+            });
+            Ok(())
+        });
+        btn.Click(&handler)?;
+        theme_row.Children()?.Append(&btn)?;
+    }
+    mica_stack.Children()?.Append(&theme_row)?;
+    mica_stack.Children()?.Append(&muted_text(
+        "System follows the Windows light/dark mode. Accent color always matches your Windows accent.",
+    )?)?;
+
     mica_card.SetChild(&mica_stack)?;
     panel.Children()?.Append(&mica_card)?;
 
@@ -4308,6 +4461,7 @@ fn build_settings_page(
         let url = server_box_ref.Text()?.to_string();
         store_srv.dispatch(AppAction::UpdatePreferences {
             mica_alt: None,
+            theme: None,
             streaming_server_url: Some(url),
             window_size: None,
         });
@@ -4539,7 +4693,7 @@ fn accent_button(label: &str) -> Result<mxc::Button> {
         Bottom: 8.0,
     })?;
     btn.SetBackground(&solid_brush(STREMIO_PURPLE)?)?;
-    btn.SetForeground(&solid_brush(TEXT_PRIMARY)?)?;
+    btn.SetForeground(&solid_brush(TEXT_ON_ACCENT)?)?;
     btn.SetBorderThickness(mux::Thickness {
         Left: 0.0,
         Top: 0.0,
@@ -4604,6 +4758,7 @@ fn corner_radius(radius: f64) -> mux::CornerRadius {
 }
 
 fn solid_brush(color: u32) -> Result<mxm::SolidColorBrush> {
+    let color = map_color(color);
     let a = ((color >> 24) & 0xFF) as u8;
     let r = ((color >> 16) & 0xFF) as u8;
     let g = ((color >> 8) & 0xFF) as u8;

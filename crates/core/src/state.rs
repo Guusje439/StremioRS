@@ -2,7 +2,9 @@ use crate::addon::AddonTransport;
 use crate::catalog::{Catalog, CatalogItem};
 use crate::library::{now_iso8601_utc, LibraryItem};
 use crate::meta::{parse_stremio_protocol_uri, MetaDetail, Stream, Subtitle};
-use crate::storage::{default_state_path, load_state, save_state, AppPreferences, PersistedState};
+use crate::storage::{
+    default_state_path, load_state, save_state, AppPreferences, PersistedState, ThemePreference,
+};
 use crate::stremio_api::{StremioApiClient, StremioCredentials};
 use anyhow::Result;
 use parking_lot::RwLock;
@@ -302,6 +304,7 @@ pub enum AppAction {
     },
     UpdatePreferences {
         mica_alt: Option<bool>,
+        theme: Option<ThemePreference>,
         streaming_server_url: Option<String>,
         window_size: Option<(i32, i32)>,
     },
@@ -500,6 +503,7 @@ impl AppStore {
             }
             AppAction::UpdatePreferences {
                 mica_alt,
+                theme,
                 streaming_server_url,
                 window_size,
             } => {
@@ -507,6 +511,10 @@ impl AppStore {
                 self.update_status(|s| {
                     if let Some(alt) = mica_alt {
                         s.preferences.mica_alt = alt;
+                        ui_dirty = true;
+                    }
+                    if let Some(theme) = theme {
+                        s.preferences.theme = theme;
                         ui_dirty = true;
                     }
                     if let Some(url) = streaming_server_url {

@@ -48,6 +48,7 @@ windows = { version = "0.37", features = [
     "Foundation_Collections",
     "UI",
     "UI_Text",
+    "UI_ViewManagement",
     "UI_Composition",
     "UI_Xaml_Interop",
     "ApplicationModel",

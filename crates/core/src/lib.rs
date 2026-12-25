@@ -15,6 +15,6 @@ pub use meta::{
     Video,
 };
 pub use state::{AppAction, AppEvent, AppState, AppStore, View};
-pub use storage::{AppPreferences, PersistedState, DEFAULT_STREAMING_SERVER_URL};
+pub use storage::{AppPreferences, PersistedState, ThemePreference, DEFAULT_STREAMING_SERVER_URL};
 pub use stremio_api::{StremioApiClient, StremioCredentials, StremioUserProfile};
 pub use subtitle::{active_cue_text, fetch_subtitle_cues, parse_srt_or_vtt, SubtitleCue};

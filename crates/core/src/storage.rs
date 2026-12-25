@@ -8,11 +8,22 @@ use tracing::warn;
 
 pub const DEFAULT_STREAMING_SERVER_URL: &str = "http://127.0.0.1:11470";
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AppPreferences {
     #[serde(default = "default_mica_alt")]
     pub mica_alt: bool,
+    #[serde(default)]
+    pub theme: ThemePreference,
     #[serde(default = "default_streaming_server_url")]
     pub streaming_server_url: String,
     #[serde(default = "default_window_width")]
@@ -41,6 +52,7 @@ impl Default for AppPreferences {
     fn default() -> Self {
         Self {
             mica_alt: default_mica_alt(),
+            theme: ThemePreference::default(),
             streaming_server_url: default_streaming_server_url(),
             window_width: default_window_width(),
             window_height: default_window_height(),
@@ -185,6 +197,7 @@ mod tests {
             }],
             preferences: AppPreferences {
                 mica_alt: false,
+                theme: ThemePreference::Dark,
                 streaming_server_url: "http://127.0.0.1:11470".to_string(),
                 window_width: 1440,
                 window_height: 900,

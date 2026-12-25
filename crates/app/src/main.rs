@@ -1,8 +1,9 @@
 #![windows_subsystem = "windows"]
 
-mod dx12;
 mod mica;
+mod mpv;
 mod player;
+mod theme;
 mod ui;
 
 use anyhow::Result;
@@ -157,7 +158,7 @@ fn runtime_handle() -> Result<tokio::runtime::Handle> {
 
 fn run() -> Result<()> {
     let runtime = runtime_handle()?;
-    player::set_runtime(runtime.clone());
+    theme::refresh_from_system();
     player::probe_system_codecs();
     let store = AppStore::new(runtime)?;
     store.dispatch(AppAction::Bootstrap);
@@ -181,7 +182,6 @@ fn run() -> Result<()> {
     }));
     ui::shutdown_ui();
     player::shutdown();
-    dx12::shutdown();
     if let Some(bootstrap) = bootstrap {
         bootstrap.uninitialize();
     }
