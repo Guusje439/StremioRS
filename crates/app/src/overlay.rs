@@ -519,7 +519,12 @@ unsafe fn draw_bar(
         .cast::<ID2D1Brush>()?;
     rt.FillRoundedRectangle(&glass, &background);
     let border = solid(rt, &color(1.0, 1.0, 1.0, 0.16 * alpha))?.cast::<ID2D1Brush>()?;
-    rt.DrawRoundedRectangle(&glass, &border, (1.0 * s).max(1.0), None::<ID2D1StrokeStyle>);
+    rt.DrawRoundedRectangle(
+        &glass,
+        &border,
+        (1.0 * s).max(1.0),
+        None::<ID2D1StrokeStyle>,
+    );
 
     // Seek bar: track, accent fill, hover/drag knob.
     let fraction = if st.dragging_seek {

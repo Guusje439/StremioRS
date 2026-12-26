@@ -496,9 +496,9 @@ fn build_shell(
     top_bar.SetBackground(&solid_brush(SURFACE_TRANSPARENT)?)?;
     let top_cols = top_bar.ColumnDefinitions()?;
     for (val, unit) in [
-        (54.0, mux::GridUnitType::Pixel),  // Fixed consistent Back button slot across all views
+        (54.0, mux::GridUnitType::Pixel), // Fixed consistent Back button slot across all views
         (240.0, mux::GridUnitType::Pixel), // App logo + contextual title ("StremioRS" / film name)
-        (1.0, mux::GridUnitType::Star),    // Centered Search pill + drag area
+        (1.0, mux::GridUnitType::Star),   // Centered Search pill + drag area
         (240.0, mux::GridUnitType::Pixel), // Status + Codec warning + Account
         (148.0, mux::GridUnitType::Pixel), // Native Windows 11 Min/Max/Close reserve
     ] {
@@ -1084,7 +1084,9 @@ fn render_state(state: AppState) -> Result<()> {
         } else {
             requested_theme(pref)
         };
-        let _ = handles.top_bar_border.SetBackground(&solid_brush(topbar_bg)?);
+        let _ = handles
+            .top_bar_border
+            .SetBackground(&solid_brush(topbar_bg)?);
         let _ = handles.brand_title.SetForeground(&solid_brush(title_fg)?);
         let _ = handles.title_bar.SetRequestedTheme(bar_theme);
         let _ = handles.back_btn.SetRequestedTheme(bar_theme);

@@ -13,9 +13,7 @@ use windows::Win32::System::WinRT::{
     CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetForegroundWindow, SW_SHOWNORMAL,
-};
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow, SW_SHOWNORMAL};
 use windows_app::Microsoft::UI::Composition::ICompositionSupportsSystemBackdrop;
 use windows_app::Microsoft::UI::Composition::SystemBackdrops::{
     DesktopAcrylicController, MicaController, MicaKind, SystemBackdropConfiguration,
