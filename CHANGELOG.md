@@ -4,6 +4,22 @@ All notable changes to **StremioRS** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1] - 2026-12-27
+
+### Added
+- Live Windows 11 Acrylic materials and complete fullscreen overlay settings bar and popup menus (Speed, Audio, Subtitles, Volume, Next Episode, External player).
+
+### Security
+- Validate addon-supplied links (`http`, `https`, and `magnet` only) and require explicit user confirmation before installing external `stremio://` addons (#5).
+
+### Fixed
+- Statically link the MSVC CRT (`+crt-static` in `.cargo/config.toml`) so `stremio-winui.exe` runs on clean Windows 11 systems without requiring the Visual C++ Redistributable (`VCRUNTIME140.dll`, fixing exit code `0xC0000135` / WinGet `Validation-Executable-Error`).
+- Eliminate fullscreen overlay `WM_PAINT` `RefCell` re-entrancy and return `MA_NOACTIVATE` from fullscreen overlay bar and menu popups.
+- Locate the Cargo profile output directory robustly from `OUT_DIR` in `crates/app/build.rs` for Cargo `1.100.0` (#8).
+
+### Changed
+- Bump pinned Rust toolchain to `1.100.0` (#6), upgrade `parking_lot` to `0.13.0` (#3), update compatible Cargo dependencies (#7), and update GitHub Actions (`actions/checkout@v7` and `actions/upload-artifact@v7`, #1 & #2).
+
 ## [1.0.0] - 2026-12-27
 
 ### Added
