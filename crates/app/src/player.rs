@@ -2,17 +2,7 @@ use crate::mpv::{MpvPlayer, MpvTrackInfo};
 use std::cell::RefCell;
 use std::sync::{Mutex, OnceLock};
 use stremio_core_rs::display_language_name;
-use windows::core::HSTRING;
-use windows::Media::Core::{CodecCategory, CodecKind, CodecQuery, CodecSubtypes};
 use windows::Win32::Foundation::HWND;
-use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
-
-const MF_VIDEO_FORMAT_AV1_GUID: &str = "{31305641-0000-0010-8000-00AA00389B71}";
-
-pub const MS_STORE_HEVC_URL: &str = "ms-windows-store://pdp/?ProductId=9nmzlz57r3t7";
-pub const MS_STORE_HEVC_OEM_URL: &str = "ms-windows-store://pdp/?ProductId=9n4wgh0z6vhq";
-pub const MS_STORE_DOLBY_URL: &str = "ms-windows-store://pdp/?ProductId=9n0866fs04w8";
-pub const MS_STORE_AV1_URL: &str = "ms-windows-store://pdp/?ProductId=9mvzqvxjbq9v";
 
 #[derive(Debug, Clone)]
 pub struct MediaTrack {
@@ -21,29 +11,11 @@ pub struct MediaTrack {
     pub selected: bool,
 }
 
-/// Reports which optional Microsoft Store codec extensions are present on the system.
-/// Playback itself uses libmpv's bundled ffmpeg decoders, so these are informational only.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct CodecSupport {
-    pub checked: bool,
-    pub hevc: bool,
-    pub ac3: bool,
-    pub eac3: bool,
-    pub av1: bool,
-}
-
-impl CodecSupport {
-    pub fn dolby_audio(&self) -> bool {
-        self.ac3 || self.eac3
-    }
-}
-
 #[derive(Default)]
 struct ExternalSubtitleState {
     active_url: Option<String>,
 }
 
-static CODEC_SUPPORT: OnceLock<Mutex<CodecSupport>> = OnceLock::new();
 static EXTERNAL_SUBS: OnceLock<Mutex<ExternalSubtitleState>> = OnceLock::new();
 
 thread_local! {
@@ -51,99 +23,8 @@ thread_local! {
     static CURRENT_URL: RefCell<String> = RefCell::new(String::new());
 }
 
-fn codec_cache() -> &'static Mutex<CodecSupport> {
-    CODEC_SUPPORT.get_or_init(|| Mutex::new(CodecSupport::default()))
-}
-
 fn external_subs_cache() -> &'static Mutex<ExternalSubtitleState> {
     EXTERNAL_SUBS.get_or_init(|| Mutex::new(ExternalSubtitleState::default()))
-}
-
-/// Runs a non-blocking background Windows `CodecQuery` probe on an MTA thread
-/// so WinUI 3 startup is never delayed or deadlocked. Informational only (libmpv backend).
-pub fn probe_system_codecs() {
-    std::thread::Builder::new()
-        .name("stremio-codec-probe".to_string())
-        .spawn(|| {
-            let support = query_windows_codecs_on_mta();
-            if let Ok(mut guard) = codec_cache().lock() {
-                *guard = support;
-            }
-            tracing::info!(
-                "System codec extensions (informational): HEVC={}, AC-3={}, E-AC-3={}, AV1={}",
-                support.hevc,
-                support.ac3,
-                support.eac3,
-                support.av1
-            );
-        })
-        .ok();
-}
-
-/// Synchronously re-probes installed Windows 11 codecs on a short-lived MTA thread (safe from STA).
-pub fn recheck_codecs() -> CodecSupport {
-    let support = std::thread::Builder::new()
-        .name("stremio-codec-recheck".to_string())
-        .spawn(query_windows_codecs_on_mta)
-        .ok()
-        .and_then(|h| h.join().ok())
-        .unwrap_or_else(codec_support);
-    if let Ok(mut guard) = codec_cache().lock() {
-        *guard = support;
-    }
-    support
-}
-
-pub fn codec_support() -> CodecSupport {
-    let cached = codec_cache()
-        .lock()
-        .map(|g| *g)
-        .unwrap_or_else(|_| CodecSupport::default());
-    if cached.checked {
-        cached
-    } else {
-        recheck_codecs()
-    }
-}
-
-fn query_windows_codecs_on_mta() -> CodecSupport {
-    let mut support = CodecSupport {
-        checked: true,
-        hevc: false,
-        ac3: false,
-        eac3: false,
-        av1: false,
-    };
-
-    unsafe {
-        let init_ok = RoInitialize(RO_INIT_MULTITHREADED).is_ok();
-        if let Ok(query) = CodecQuery::new() {
-            if let Ok(subtype) = CodecSubtypes::VideoFormatHevc() {
-                support.hevc = has_decoder(&query, CodecKind::Video, &subtype);
-            }
-            if let Ok(subtype) = CodecSubtypes::AudioFormatDolbyAC3() {
-                support.ac3 = has_decoder(&query, CodecKind::Audio, &subtype);
-            }
-            if let Ok(subtype) = CodecSubtypes::AudioFormatDolbyDDPlus() {
-                support.eac3 = has_decoder(&query, CodecKind::Audio, &subtype);
-            }
-            let av1_subtype = HSTRING::from(MF_VIDEO_FORMAT_AV1_GUID);
-            support.av1 = has_decoder(&query, CodecKind::Video, &av1_subtype);
-        }
-        if init_ok {
-            RoUninitialize();
-        }
-    }
-    support
-}
-
-fn has_decoder(query: &CodecQuery, kind: CodecKind, subtype: &HSTRING) -> bool {
-    query
-        .FindAllAsync(kind, CodecCategory::Decoder, subtype)
-        .and_then(|op| op.get())
-        .and_then(|list| list.Size())
-        .map(|count| count > 0)
-        .unwrap_or(false)
 }
 
 /// Starts playback through libmpv. The mpv context and its video host HWND survive page

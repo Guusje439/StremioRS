@@ -1267,7 +1267,7 @@ fn build_continue_card(item: &LibraryItem, store: &Arc<AppStore>) -> Result<mux:
     let media_box = mxc::Grid::new()?;
     media_box.SetWidth(236.0)?;
     media_box.SetHeight(132.0)?;
-    media_box.SetBackground(&solid_brush(SURFACE_POSTER_FALLBACK)?)?;
+    media_box.SetBackground(&surface_brush(SURFACE_POSTER_FALLBACK)?)?;
 
     if let Some(poster) = &item.poster {
         if let Some(bitmap) = cached_bitmap(poster, 280) {
@@ -1713,7 +1713,7 @@ fn build_discover_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::U
         let poster_frame = mxc::Border::new()?;
         poster_frame.SetHeight(240.0)?;
         poster_frame.SetCornerRadius(corner_radius(10.0))?;
-        poster_frame.SetBackground(&solid_brush(SURFACE_POSTER_FALLBACK)?)?;
+        poster_frame.SetBackground(&surface_brush(SURFACE_POSTER_FALLBACK)?)?;
         if let Some(img_url) = preview.background.as_ref().or(preview.poster.as_ref()) {
             if let Some(bitmap) = cached_bitmap(img_url, 320) {
                 let img = mxc::Image::new()?;
@@ -1939,7 +1939,7 @@ fn build_calendar_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::U
             poster_box.SetWidth(44.0)?;
             poster_box.SetHeight(66.0)?;
             poster_box.SetCornerRadius(corner_radius(6.0))?;
-            poster_box.SetBackground(&solid_brush(SURFACE_POSTER_FALLBACK)?)?;
+            poster_box.SetBackground(&surface_brush(SURFACE_POSTER_FALLBACK)?)?;
             poster_box.SetHorizontalAlignment(mux::HorizontalAlignment::Left)?;
             poster_box.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
             if let Some(poster) = &item.poster {
@@ -2146,7 +2146,7 @@ fn build_addons_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
         logo_box.SetWidth(40.0)?;
         logo_box.SetHeight(40.0)?;
         logo_box.SetCornerRadius(corner_radius(8.0))?;
-        logo_box.SetBackground(&solid_brush(SURFACE_POSTER_FALLBACK)?)?;
+        logo_box.SetBackground(&surface_brush(SURFACE_POSTER_FALLBACK)?)?;
         logo_box.SetHorizontalAlignment(mux::HorizontalAlignment::Left)?;
         logo_box.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
         if let Some(logo_url) = addon
@@ -2368,7 +2368,7 @@ fn build_detail_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
     poster_border.SetWidth(152.0)?;
     poster_border.SetHeight(228.0)?;
     poster_border.SetCornerRadius(corner_radius(10.0))?;
-    poster_border.SetBackground(&solid_brush(SURFACE_POSTER_FALLBACK)?)?;
+    poster_border.SetBackground(&surface_brush(SURFACE_POSTER_FALLBACK)?)?;
     poster_border.SetHorizontalAlignment(mux::HorizontalAlignment::Left)?;
     if let Some(poster) = &meta.poster {
         if let Some(bitmap) = cached_bitmap(poster, 240) {
@@ -2486,7 +2486,7 @@ fn build_detail_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
         Right: 14.0,
         Bottom: 8.0,
     })?;
-    lib_btn.SetBackground(&solid_brush(if in_library {
+    lib_btn.SetBackground(&surface_brush(if in_library {
         0x38_22_B3_65
     } else {
         SURFACE_CARD_ELEVATED
@@ -2522,7 +2522,7 @@ fn build_detail_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
         Right: 14.0,
         Bottom: 8.0,
     })?;
-    watched_btn.SetBackground(&solid_brush(if is_watched {
+    watched_btn.SetBackground(&surface_brush(if is_watched {
         STREMIO_PURPLE_SOFT
     } else {
         SURFACE_CARD_ELEVATED
@@ -2717,7 +2717,7 @@ fn build_detail_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
             ep_thumb.SetWidth(124.0)?;
             ep_thumb.SetHeight(70.0)?;
             ep_thumb.SetCornerRadius(corner_radius(6.0))?;
-            ep_thumb.SetBackground(&solid_brush(SURFACE_POSTER_FALLBACK)?)?;
+            ep_thumb.SetBackground(&surface_brush(SURFACE_POSTER_FALLBACK)?)?;
             ep_thumb.SetHorizontalAlignment(mux::HorizontalAlignment::Left)?;
             ep_thumb.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
             if let Some(thumb_url) = ep.thumbnail.as_deref().filter(|u| !u.trim().is_empty()) {
@@ -3132,7 +3132,7 @@ fn build_player_page(
     thumb_border.SetWidth(40.0)?;
     thumb_border.SetHeight(40.0)?;
     thumb_border.SetCornerRadius(corner_radius(6.0))?;
-    thumb_border.SetBackground(&solid_brush(SURFACE_POSTER_FALLBACK)?)?;
+    thumb_border.SetBackground(&surface_brush(SURFACE_POSTER_FALLBACK)?)?;
     if let Some(p_url) = poster {
         if let Some(bitmap) = cached_bitmap(p_url, 96) {
             let p_img = mxc::Image::new()?;
@@ -3942,12 +3942,11 @@ fn force_rerender_current_page() {
     }
 }
 
-fn build_settings_codecs_card() -> Result<mux::UIElement> {
-    let codecs = player::codec_support();
+fn build_settings_playback_card() -> Result<mux::UIElement> {
     let card = surface_card()?;
 
     let stack = mxc::StackPanel::new()?;
-    stack.SetSpacing(12.0)?;
+    stack.SetSpacing(10.0)?;
 
     let title_row = mxc::StackPanel::new()?;
     title_row.SetOrientation(mxc::Orientation::Horizontal)?;
@@ -3964,147 +3963,11 @@ fn build_settings_codecs_card() -> Result<mux::UIElement> {
     stack.Children()?.Append(&title_row)?;
 
     stack.Children()?.Append(&muted_text(
-        "StremioRS plays video through libmpv (ffmpeg) with WASAPI audio and D3D11 hardware acceleration. Every codec — HEVC, AV1, HDR, Dolby TrueHD, DTS, AC-3/E-AC-3, Atmos, AAC, Opus, FLAC — is decoded internally, so no Microsoft Store codec extensions are required. The system extensions below are listed for reference only.",
+        "StremioRS plays video through libmpv with hardware-accelerated D3D11 rendering and WASAPI audio — all video, HDR, surround audio, and subtitle formats are decoded natively with no extra codec extensions needed.",
     )?)?;
-
-    stack.Children()?.Append(&build_codec_status_row(
-        "HEVC Video Extensions (H.265 / 4K HDR)",
-        "Optional for other Windows apps (libmpv decodes HEVC built in)",
-        codecs.hevc,
-        player::MS_STORE_HEVC_URL,
-        Some(("OEM Version", player::MS_STORE_HEVC_OEM_URL)),
-    )?)?;
-
-    stack.Children()?.Append(&build_codec_status_row(
-        "Dolby Digital Audio (AC-3 / E-AC-3)",
-        "Optional for other Windows apps (libmpv decodes Dolby built in)",
-        codecs.dolby_audio(),
-        player::MS_STORE_DOLBY_URL,
-        None,
-    )?)?;
-
-    stack.Children()?.Append(&build_codec_status_row(
-        "AV1 Video Extension",
-        "Optional for other Windows apps (libmpv decodes AV1 built in)",
-        codecs.av1,
-        player::MS_STORE_AV1_URL,
-        None,
-    )?)?;
-
-    let recheck_btn = mxc::Button::new()?;
-    recheck_btn.SetContent(&text_content("Re-check Installed Codecs")?)?;
-    recheck_btn.SetCornerRadius(corner_radius(6.0))?;
-    let recheck_handler = mux::RoutedEventHandler::new(move |_s, _a| {
-        let _ = player::recheck_codecs();
-        force_rerender_current_page();
-        Ok(())
-    });
-    recheck_btn.Click(&recheck_handler)?;
-    stack.Children()?.Append(&recheck_btn)?;
 
     card.SetChild(&stack)?;
     Ok(card.cast()?)
-}
-
-fn build_codec_status_row(
-    name: &str,
-    description: &str,
-    installed: bool,
-    store_url: &'static str,
-    secondary_link: Option<(&'static str, &'static str)>,
-) -> Result<mux::UIElement> {
-    let row_card = mxc::Border::new()?;
-    row_card.SetBackground(&surface_brush(SURFACE_CARD_ELEVATED)?)?;
-    row_card.SetCornerRadius(corner_radius(8.0))?;
-    row_card.SetPadding(mux::Thickness {
-        Left: 14.0,
-        Top: 12.0,
-        Right: 14.0,
-        Bottom: 12.0,
-    })?;
-
-    let grid = mxc::Grid::new()?;
-    let cols = grid.ColumnDefinitions()?;
-    let c0 = mxc::ColumnDefinition::new()?;
-    c0.SetWidth(mux::GridLength {
-        Value: 1.0,
-        GridUnitType: mux::GridUnitType::Star,
-    })?;
-    let c1 = mxc::ColumnDefinition::new()?;
-    c1.SetWidth(mux::GridLength {
-        Value: 1.0,
-        GridUnitType: mux::GridUnitType::Auto,
-    })?;
-    cols.Append(&c0)?;
-    cols.Append(&c1)?;
-
-    let left = mxc::StackPanel::new()?;
-    left.SetSpacing(4.0)?;
-    left.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
-
-    let name_line = mxc::StackPanel::new()?;
-    name_line.SetOrientation(mxc::Orientation::Horizontal)?;
-    name_line.SetSpacing(8.0)?;
-    name_line.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
-    name_line
-        .Children()?
-        .Append(&styled_text(name, 14.0, TEXT_PRIMARY, Some(FONT_SEMIBOLD))?)?;
-    let (badge_label, badge_bg, badge_fg) = if installed {
-        ("✓ Installed", STATUS_OK_BG, TEXT_PRIMARY)
-    } else {
-        ("Not Installed", SURFACE_CARD, TEXT_SECONDARY)
-    };
-    name_line
-        .Children()?
-        .Append(&account_badge(badge_label, badge_bg, badge_fg)?)?;
-    left.Children()?.Append(&name_line)?;
-
-    let desc_tb = styled_text(description, 12.0, TEXT_MUTED, None)?;
-    desc_tb.SetTextWrapping(mux::TextWrapping::WrapWholeWords)?;
-    left.Children()?.Append(&desc_tb)?;
-    mxc::Grid::SetColumn(&left, 0)?;
-    grid.Children()?.Append(&left)?;
-
-    if !installed {
-        let btns = mxc::StackPanel::new()?;
-        btns.SetOrientation(mxc::Orientation::Horizontal)?;
-        btns.SetSpacing(6.0)?;
-        btns.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
-        btns.SetMargin(mux::Thickness {
-            Left: 12.0,
-            Top: 0.0,
-            Right: 0.0,
-            Bottom: 0.0,
-        })?;
-
-        let primary = mxc::Button::new()?;
-        primary.SetContent(&text_content("Microsoft Store")?)?;
-        primary.SetCornerRadius(corner_radius(6.0))?;
-        let p_handler = mux::RoutedEventHandler::new(move |_s, _a| {
-            let _ = open_uri(store_url);
-            Ok(())
-        });
-        primary.Click(&p_handler)?;
-        btns.Children()?.Append(&primary)?;
-
-        if let Some((sec_label, sec_url)) = secondary_link {
-            let sec_btn = mxc::Button::new()?;
-            sec_btn.SetContent(&text_content(sec_label)?)?;
-            sec_btn.SetCornerRadius(corner_radius(6.0))?;
-            let s_handler = mux::RoutedEventHandler::new(move |_s, _a| {
-                let _ = open_uri(sec_url);
-                Ok(())
-            });
-            sec_btn.Click(&s_handler)?;
-            btns.Children()?.Append(&sec_btn)?;
-        }
-
-        mxc::Grid::SetColumn(&btns, 1)?;
-        grid.Children()?.Append(&btns)?;
-    }
-
-    row_card.SetChild(&grid)?;
-    Ok(row_card.cast()?)
 }
 
 fn set_slider_value(slider: &mxc::Slider, value: f64) -> Result<()> {
@@ -4586,8 +4449,8 @@ fn build_settings_page(
     acct_card.SetChild(&acct_stack)?;
     panel.Children()?.Append(&acct_card)?;
 
-    // 2. Playback Engine & Optional System Codecs
-    panel.Children()?.Append(&build_settings_codecs_card()?)?;
+    // 2. Playback Engine
+    panel.Children()?.Append(&build_settings_playback_card()?)?;
 
     // 3. Interface (Windows 11 Acrylic & Mica)
     let mica_card = surface_card()?;
@@ -4788,7 +4651,7 @@ fn build_poster_card(
     image_border.SetWidth(154.0)?;
     image_border.SetHeight(228.0)?;
     image_border.SetCornerRadius(corner_radius(7.0))?;
-    image_border.SetBackground(&solid_brush(SURFACE_POSTER_FALLBACK)?)?;
+    image_border.SetBackground(&surface_brush(SURFACE_POSTER_FALLBACK)?)?;
 
     let img = mxc::Image::new()?;
     img.SetStretch(mxm::Stretch::UniformToFill)?;
@@ -4891,7 +4754,7 @@ fn muted_text(text: &str) -> Result<mxc::TextBlock> {
 
 fn account_badge(label: &str, bg: u32, fg: u32) -> Result<mxc::Border> {
     let badge = mxc::Border::new()?;
-    badge.SetBackground(&solid_brush(bg)?)?;
+    badge.SetBackground(&surface_brush(bg)?)?;
     badge.SetCornerRadius(corner_radius(10.0))?;
     badge.SetPadding(mux::Thickness {
         Left: 10.0,
@@ -5040,9 +4903,11 @@ fn surface_brush(color: u32) -> Result<mxm::Brush> {
         SURFACE_CARD => Some(if light { (0.64, 0.84) } else { (0.58, 0.72) }),
         SURFACE_CARD_ELEVATED => Some(if light { (0.72, 0.88) } else { (0.66, 0.76) }),
         SURFACE_CARD_ACTIVE => Some(if light { (0.42, 0.72) } else { (0.48, 0.66) }),
+        SURFACE_POSTER_FALLBACK => Some(if light { (0.76, 0.88) } else { (0.74, 0.80) }),
         SURFACE_HERO_SCRIM => Some(if light { (0.68, 0.74) } else { (0.68, 0.72) }),
         SURFACE_PLAYER_DECK | 0xE6_0A_0A_0E => Some((0.72, 0.76)),
         0xCC_14_14_20 => Some((0.60, 0.66)),
+        STATUS_OK_BG => Some(if light { (0.42, 0.76) } else { (0.44, 0.68) }),
         STREMIO_PURPLE_SOFT => Some(if light { (0.34, 0.72) } else { (0.36, 0.62) }),
         _ => None,
     };

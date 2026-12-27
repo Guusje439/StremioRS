@@ -1,6 +1,6 @@
 # AGENTS.md — StremioRS Agent & Contributor Engineering Guide
 
-This repository (**StremioRS**) is a native **Windows 11** Stremio client written in **Rust** (`1.88.0`), built with **WinUI 3** (`Windows App SDK 1.8`), **Windows 11 Mica / Mica Alt**, a **libmpv** playback engine (hardware-accelerated D3D11 video + WASAPI audio), and an asynchronous **Tokio / Reqwest** core.
+This repository (**StremioRS**) is a native **Windows 11** Stremio client written in **Rust** (`1.88.0`), built with **WinUI 3** (`Windows App SDK 1.8`), **Windows 11 Acrylic & Mica / Mica Alt**, a **libmpv** playback engine (hardware-accelerated D3D11 video + WASAPI audio), and an asynchronous **Tokio / Reqwest** core.
 
 Read this guide before making any edits so changes compile cleanly on the first CI run and adhere to Windows 11 / WinUI 3 invariants.
 
@@ -13,10 +13,10 @@ Read this guide before making any edits so changes compile cleanly on the first 
 | `crates/core/` (`stremio-core-rs`) | Platform-independent async Stremio protocol client, addon transport, TTL cache, local JSON state persistence (`%LOCALAPPDATA%\StremioRS\state.json`), and unidirectional `AppStore` (`RwLock<AppState>`). Contains unit tests (`cargo test -p stremio-core-rs`). |
 | `crates/app/` (`stremio-winui`) | Windows 11 WinUI 3 desktop executable (see file map below). |
 | `crates/app/src/main.rs` | Entry point: PerMonitorV2 DPI, AppUserModelID, STA init, packaged/unpackaged Windows App Runtime bootstrap, `stremio://` activation args. |
-| `crates/app/src/mica.rs` | Mica/Mica Alt backdrops, `AppWindow` setup (tall title bar, centering), DWM chrome, fullscreen presenter transitions, `window_hwnd`. |
+| `crates/app/src/mica.rs` | Acrylic, Mica, and Mica Alt backdrops, `AppWindow` setup (tall title bar, centering), DWM chrome, fullscreen presenter transitions, `window_hwnd`. |
 | `crates/app/src/mpv.rs` | libmpv loader (`libmpv-2.dll` via `LoadLibrary`) and `MpvPlayer`: option setup, `wid` embedding into a child HWND, bounds, transport, track enumeration, mute, diagnostics. |
-| `crates/app/src/player.rs` | Public player API over `MpvPlayer`: `attach_and_play`, `set_video_bounds`, `fill_client_area`, transport, volume/mute, progress, audio/subtitle tracks, external subtitles, codec probe (Settings info only). |
-| `crates/app/src/overlay.rs` | Fullscreen translucent overlay controls: two layered per-pixel-alpha child windows (bottom control bar + center play/pause flash) drawn with Direct2D → WIC bitmap → `UpdateLayeredWindow`. |
+| `crates/app/src/player.rs` | Public player API over `MpvPlayer`: `attach_and_play`, `set_video_bounds`, `fill_client_area`, transport, volume/mute, progress, speed, audio/subtitle tracks, and external subtitles. |
+| `crates/app/src/overlay.rs` | Fullscreen DWM Acrylic overlay controls: `StremioRsOverlayBar` (full settings bar), `StremioRsOverlayMenu` (floating Speed/Audio/Subtitles popup menu with scrolling), and layered `StremioRsOverlayFlash` center play/pause flash. |
 | `crates/app/src/theme.rs` | System light/dark detection (`UISettings`), accent color, `ThemePreference` state, live theme-change counter. |
 | `crates/app/src/ui.rs` | WinUI 3 Fluent shell & all views, Windows Media Player–inspired player page, color mapping (`map_color`), libmpv host bounds sync, fullscreen chrome logic, keyboard accelerators. |
 | `crates/app/build.rs` | Embeds the Windows application manifest (`PerMonitorV2` DPI awareness + `long_path_aware`) via `embed-manifest` and copies `Microsoft.WindowsAppRuntime.Bootstrap.dll` beside the built `.exe`. |
@@ -149,15 +149,15 @@ Deploy the built executable + `Microsoft.WindowsAppRuntime.Bootstrap.dll` + `lib
    - `Addons`: lists installed addons, supports adding/installing an addon (`manifest.json` / `stremio://`) and uninstalling (while keeping at least 1 addon).
 6. **Settings & Customization**:
    - `General • Stremio Account`: signed-in profile card (avatar/initials, stats tiles, `Sync Account Now`, `Manage on stremio.com`, `Sign out`) or login/register form works cleanly.
-   - `Windows 11 Media Codecs`: informational probe card displays installed/missing status (`HEVC`, `AC-3/E-AC-3`, `AV1`) + `Re-check Installed Codecs`.
-   - `Interface • Windows 11 Native Mica`: toggling `Mica Base` / `Mica Alt` and `Theme` (`System`, `Light`, `Dark`) updates live backdrop, surfaces, and Windows accent colors across pages.
+   - `Playback Engine`: concise `libmpv` info card (`libmpv — All Codecs Built In`).
+   - `Interface • Windows 11 Acrylic & Mica`: toggling `Acrylic` / `Mica Base` / `Mica Alt` and `Theme` (`System`, `Light`, `Dark`) updates live backdrop, Acrylic surfaces, and Windows accent colors across pages.
    - `Player • Streaming server URL`: saving a streaming server URL persists across updates.
 7. **Video Player, Tracks, Subtitles & Fullscreen Overlay**:
    - `libmpv` renders hardware-accelerated video smoothly inside the stage (`%LOCALAPPDATA%\StremioRS\playback-diagnostics.txt` confirms active `hwdec-current` != `no`) with working WASAPI audio.
    - Transport & UI: Play/Pause (`Space` / button), Skip `-10s` (`Left`), Skip `+30s` (`Right`), timeline Seek slider drag (no raw-seconds tooltip), Mute/Unmute (`M`), and Volume slider work cleanly.
    - **Audio Language** (`MenuFlyout`): lists tracks with language/codec and switches tracks live.
    - **Subtitles (`CC`)** (`MenuFlyout`): supports `Off`, embedded subtitle tracks, and online OpenSubtitles tracks rendered via `libass`.
-   - **Windowed drag + Fullscreen**: dragging the player top bar moves the window; toggling Fullscreen (`F`, player button, or double-tap) hides chrome and activates the D2D translucent fullscreen overlay controls + center Play/Pause flash; exiting Fullscreen (`Esc` or overlay button) cleanly restores window chrome and dragging; pressing `Esc` in windowed player closes back to Detail (with no floating `"Esc"` badge).
+   - **Windowed drag + Fullscreen**: dragging the player top bar moves the window; toggling Fullscreen (`F`, player button, or double-tap) hides chrome and activates the DWM Acrylic fullscreen overlay bar (including Speed, Audio, Subtitles, Volume, Next Episode, External player, Exit Fullscreen) + floating Acrylic popup menus + center Play/Pause flash; exiting Fullscreen (`Esc` or overlay button) cleanly restores window chrome and dragging (`Esc` dismisses an open popup menu first); pressing `Esc` in windowed player closes back to Detail (with no floating `"Esc"` badge).
 8. **Clean Exit & Zero Crash Verification**:
    - Closing the window persists progress & window bounds cleanly and exits completely.
    - Check the Windows Application Event Log (`Level = 2` around test timestamp) and verify **zero** crash events (`0xC0000005` / `combase.dll` / `.exe` faults).

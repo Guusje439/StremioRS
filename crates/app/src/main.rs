@@ -160,7 +160,6 @@ fn runtime_handle() -> Result<tokio::runtime::Handle> {
 fn run() -> Result<()> {
     let runtime = runtime_handle()?;
     theme::refresh_from_system();
-    player::probe_system_codecs();
     let store = AppStore::new(runtime)?;
     store.dispatch(AppAction::Bootstrap);
 

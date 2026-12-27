@@ -18,8 +18,6 @@ tracing-subscriber.workspace = true
 windows = { version = "0.37", features = [
     "implement",
     "System",
-    "Media",
-    "Media_Core",
     "Graphics",
     "Win32_Foundation",
     "Win32_System_LibraryLoader",
