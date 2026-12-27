@@ -1,7 +1,7 @@
 use crate::mpv::{MpvPlayer, MpvTrackInfo};
 use std::cell::RefCell;
 use std::sync::{Mutex, OnceLock};
-use stremio_core_rs::display_language_name;
+use stremio_core_rs::{display_language_name, is_http_url};
 use windows::Win32::Foundation::HWND;
 
 #[derive(Debug, Clone)]
@@ -277,6 +277,10 @@ pub fn active_external_subtitle_url() -> Option<String> {
 /// External Stremio addon subtitles are loaded straight into libmpv (`sub-add`), which
 /// fetches and renders them with libass — crisp native subtitle rendering, no overlay.
 pub fn add_external_subtitle(url: &str, title: &str, _lang: &str) {
+    if !is_http_url(url) {
+        tracing::warn!("Blocked non-HTTP subtitle link: {url}");
+        return;
+    }
     select_subtitle_track(None);
     if let Ok(mut state) = external_subs_cache().lock() {
         state.active_url = Some(url.to_string());

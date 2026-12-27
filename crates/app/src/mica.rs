@@ -2,7 +2,7 @@ use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicU32, Ordering};
-use stremio_core_rs::BackdropPreference;
+use stremio_core_rs::{sanitize_external_uri, BackdropPreference};
 use windows::core::{
     IInspectable, IInspectableVtbl, IUnknown, IUnknownVtbl, Interface, RawPtr, Result, GUID,
     HRESULT, HSTRING, PCWSTR,
@@ -724,6 +724,10 @@ pub fn is_foreground_window(hwnd: HWND) -> bool {
 }
 
 pub fn open_uri(uri: &str) -> Result<()> {
+    let Some(uri) = sanitize_external_uri(uri) else {
+        tracing::warn!("Blocked external link with a disallowed scheme: {uri}");
+        return Ok(());
+    };
     let operation: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
     let target: Vec<u16> = uri.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {

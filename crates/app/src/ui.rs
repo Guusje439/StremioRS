@@ -1131,6 +1131,10 @@ fn render_state(state: AppState) -> Result<()> {
 
 /// Loads and caches a decoded `BitmapImage` capped to `decode_width` logical pixels (~95% lower RAM).
 fn cached_bitmap(url: &str, decode_width: i32) -> Option<mxm::Imaging::BitmapImage> {
+    // Artwork URLs come from addons; never let them reach local files or UNC shares.
+    if !stremio_core_rs::is_http_url(url) {
+        return None;
+    }
     let key = (url.to_string(), decode_width);
     IMAGE_CACHE.with(|cache_cell| {
         let mut cache = cache_cell.borrow_mut();
@@ -1997,6 +2001,77 @@ fn build_calendar_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::U
     Ok(scroll.cast()?)
 }
 
+/// Approval card for an addon requested by an external `stremio://` link. The manifest text is
+/// untrusted, so the source URL is always shown alongside it.
+fn build_pending_addon_card(
+    addon: &stremio_core_rs::AddonTransport,
+    state: &AppState,
+    store: &Arc<AppStore>,
+) -> Result<mxc::Border> {
+    let card = surface_card()?;
+    card.SetBorderBrush(&solid_brush(STREMIO_PURPLE)?)?;
+    let stack = mxc::StackPanel::new()?;
+    stack.SetSpacing(10.0)?;
+    stack
+        .Children()?
+        .Append(&section_title("Install this addon?")?)?;
+
+    let mut lines = vec![
+        format!(
+            "A link outside StremioRS wants to install \"{}\" v{}.",
+            single_line(&addon.manifest.name),
+            single_line(&addon.manifest.version)
+        ),
+        format!("Source: {}", addon.manifest_url),
+    ];
+    if let Some(existing) = state
+        .addons
+        .iter()
+        .find(|a| a.manifest.id == addon.manifest.id)
+    {
+        lines.push(format!(
+            "This replaces your installed addon \"{}\" from {}.",
+            single_line(&existing.manifest.name),
+            existing.manifest_url
+        ));
+    }
+    lines.push("Only install addons from sources you trust.".to_string());
+    for line in &lines {
+        let text = styled_text(line, 13.0, TEXT_SECONDARY, None)?;
+        text.SetTextWrapping(mux::TextWrapping::Wrap)?;
+        stack.Children()?.Append(&text)?;
+    }
+
+    let buttons = mxc::StackPanel::new()?;
+    buttons.SetOrientation(mxc::Orientation::Horizontal)?;
+    buttons.SetSpacing(8.0)?;
+    let install_btn = accent_button("Install")?;
+    set_accessibility(&install_btn, "Install addon", "Install this addon");
+    let store_install = Arc::clone(store);
+    install_btn.Click(&mux::RoutedEventHandler::new(move |_s, _a| {
+        store_install.dispatch(AppAction::ConfirmPendingAddon);
+        Ok(())
+    }))?;
+    let cancel_btn = mxc::Button::new()?;
+    cancel_btn.SetContent(&text_content("Cancel")?)?;
+    cancel_btn.SetCornerRadius(corner_radius(6.0))?;
+    set_accessibility(
+        &cancel_btn,
+        "Cancel addon install",
+        "Don't install this addon",
+    );
+    let store_cancel = Arc::clone(store);
+    cancel_btn.Click(&mux::RoutedEventHandler::new(move |_s, _a| {
+        store_cancel.dispatch(AppAction::DismissPendingAddon);
+        Ok(())
+    }))?;
+    buttons.Children()?.Append(&cancel_btn)?;
+    buttons.Children()?.Append(&install_btn)?;
+    stack.Children()?.Append(&buttons)?;
+    card.SetChild(&stack)?;
+    Ok(card)
+}
+
 /// Dedicated Default Stremio Addons Manager view.
 fn build_addons_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIElement> {
     let scroll = mxc::ScrollViewer::new()?;
@@ -2014,6 +2089,11 @@ fn build_addons_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
     stack.SetHorizontalAlignment(mux::HorizontalAlignment::Left)?;
 
     stack.Children()?.Append(&page_title("Addons")?)?;
+    if let Some(addon) = &state.pending_addon {
+        stack
+            .Children()?
+            .Append(&build_pending_addon_card(addon, state, store)?)?;
+    }
 
     // + Add Addon bar
     let install_card = surface_card()?;
@@ -2058,11 +2138,9 @@ fn build_addons_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
     let add_handler = mux::RoutedEventHandler::new(move |_s, _a| {
         let url = addon_box_ref.Text()?.to_string();
         if !url.trim().is_empty() {
-            if url.trim().to_ascii_lowercase().starts_with("stremio://") {
-                store_add.dispatch(AppAction::HandleProtocolUri { uri: url });
-            } else {
-                store_add.dispatch(AppAction::AddAddon { manifest_url: url });
-            }
+            // Typed in by the user, so no extra confirmation (unlike external links).
+            let manifest_url = stremio_core_rs::parse_stremio_protocol_uri(&url).unwrap_or(url);
+            store_add.dispatch(AppAction::AddAddon { manifest_url });
         }
         Ok(())
     });
