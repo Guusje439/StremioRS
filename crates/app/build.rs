@@ -1,8 +1,22 @@
 use embed_manifest::manifest::{DpiAwareness, Setting};
 use embed_manifest::{embed_manifest, new_manifest};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const BOOTSTRAP_DLL: &str = "Microsoft.WindowsAppRuntime.Bootstrap.dll";
+
+fn profile_output_dir(out_dir: &Path) -> PathBuf {
+    out_dir
+        .ancestors()
+        .find(|dir| dir.file_name().and_then(|name| name.to_str()) == Some("build"))
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| {
+            panic!(
+                "unable to locate Cargo profile output directory from OUT_DIR: {}",
+                out_dir.display()
+            )
+        })
+}
 
 fn copy_bootstrap() {
     let arch = std::env::var("CARGO_CFG_TARGET_ARCH").expect("target architecture is missing");
@@ -17,10 +31,8 @@ fn copy_bootstrap() {
         );
     }
 
-    let mut output_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR is missing"));
-    output_dir.pop();
-    output_dir.pop();
-    output_dir.pop();
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR is missing"));
+    let output_dir = profile_output_dir(&out_dir);
     let destination = output_dir.join(BOOTSTRAP_DLL);
     if destination.exists() {
         std::fs::remove_file(&destination).expect("unable to replace bootstrap DLL");
