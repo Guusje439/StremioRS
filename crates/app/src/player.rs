@@ -36,12 +36,6 @@ impl CodecSupport {
     pub fn dolby_audio(&self) -> bool {
         self.ac3 || self.eac3
     }
-
-    /// libmpv ships its own decoders for every format, so missing system codecs never
-    /// block playback — warning banners stay hidden.
-    pub fn missing_required_codecs(&self) -> bool {
-        false
-    }
 }
 
 #[derive(Default)]
@@ -65,7 +59,7 @@ fn external_subs_cache() -> &'static Mutex<ExternalSubtitleState> {
     EXTERNAL_SUBS.get_or_init(|| Mutex::new(ExternalSubtitleState::default()))
 }
 
-/// Runs a non-blocking background Windows Media Foundation `CodecQuery` probe on an MTA thread
+/// Runs a non-blocking background Windows `CodecQuery` probe on an MTA thread
 /// so WinUI 3 startup is never delayed or deadlocked. Informational only (libmpv backend).
 pub fn probe_system_codecs() {
     std::thread::Builder::new()

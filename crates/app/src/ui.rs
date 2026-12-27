@@ -66,12 +66,7 @@ const STREMIO_PURPLE_SOFT: u32 = 0x34_8B_6B_FF;
 const TEXT_PRIMARY: u32 = 0xFF_F5_F5_F8;
 const TEXT_SECONDARY: u32 = 0xFF_B4_B4_C2;
 const TEXT_MUTED: u32 = 0xFF_84_84_96;
-const WARNING_SURFACE: u32 = 0xEA_2C_1E_0A;
-const WARNING_BORDER: u32 = 0xA8_FF_B9_00;
-const WARNING_ACCENT: u32 = 0xFF_FF_B9_00;
-const WARNING_TEXT_DARK: u32 = 0xFF_14_12_0E;
 const STATUS_OK_BG: u32 = 0x38_22_B3_65;
-const STATUS_WARN_BG: u32 = 0x48_FF_9D_00;
 /// White text for accent-colored backgrounds — stays white in both themes.
 const TEXT_ON_ACCENT: u32 = 0xFF_FF_FF_FF;
 
@@ -148,7 +143,6 @@ struct UiHandles {
     error_bar: mxc::InfoBar,
     status_text: mxc::TextBlock,
     search_box: mxc::AutoSuggestBox,
-    codec_warning_btn: mxc::Button,
     store: Arc<AppStore>,
     last_rendered_rev: u64,
     was_search_view: bool,
@@ -181,7 +175,6 @@ impl Drop for PlayerUiHandles {
 }
 
 static SYNCING_SEEK: AtomicBool = AtomicBool::new(false);
-static BOARD_CODEC_BANNER_DISMISSED: AtomicBool = AtomicBool::new(false);
 static IS_FULLSCREEN: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
@@ -248,7 +241,7 @@ impl IApplicationOverrides_Impl for App {
             .Append(XamlControlsResources::new()?)?;
 
         let initial_state = self.store.snapshot();
-        let initial_style = MicaStyle::from_alt_flag(initial_state.preferences.mica_alt);
+        let initial_style = MicaStyle::from_backdrop(initial_state.preferences.backdrop);
 
         // Apply the themed palette before any brush is created: the effective mode comes
         // from the user's preference combined with the system mode tracked in theme.rs.
@@ -272,7 +265,7 @@ impl IApplicationOverrides_Impl for App {
         let backdrop = match BackdropController::attach(&window, initial_style) {
             Ok(controller) => Some(controller),
             Err(error) => {
-                tracing::warn!("Unable to attach Windows 11 Mica backdrop: {error}");
+                tracing::warn!("Unable to attach Windows 11 system backdrop: {error}");
                 None
             }
         };
@@ -293,7 +286,6 @@ impl IApplicationOverrides_Impl for App {
             error_bar,
             status_text,
             search_box,
-            codec_warning_btn,
             dispatcher_queue,
         ) = build_shell(&window, backdrop.is_some(), &self.store)?;
         let init_theme = requested_theme(initial_state.preferences.theme);
@@ -323,7 +315,6 @@ impl IApplicationOverrides_Impl for App {
             error_bar,
             status_text,
             search_box,
-            codec_warning_btn,
             store: Arc::clone(&self.store),
             last_rendered_rev: 0,
             was_search_view: false,
@@ -359,6 +350,7 @@ impl IApplicationOverrides_Impl for App {
                         if let Some(app_win) = handles.app_window.as_ref() {
                             if let Some(size) = current_window_size(app_win) {
                                 store_close.dispatch(AppAction::UpdatePreferences {
+                                    backdrop: None,
                                     mica_alt: None,
                                     theme: None,
                                     streaming_server_url: None,
@@ -464,7 +456,6 @@ fn build_shell(
     mxc::InfoBar,
     mxc::TextBlock,
     mxc::AutoSuggestBox,
-    mxc::Button,
     DispatcherQueue,
 )> {
     let root = mxc::Grid::new()?;
@@ -494,7 +485,7 @@ fn build_shell(
     // Unified Windows 11 48px title bar across all views (including Player) so the
     // Back button never shifts position or duplicates across screens.
     let top_bar_border = mxc::Border::new()?;
-    top_bar_border.SetBackground(&solid_brush(SURFACE_TOPBAR)?)?;
+    top_bar_border.SetBackground(&surface_brush(SURFACE_TOPBAR)?)?;
     mxc::Grid::SetRow(&top_bar_border, 0)?;
 
     let top_bar = mxc::Grid::new()?;
@@ -636,51 +627,6 @@ fn build_shell(
     status_text.SetTextTrimming(mux::TextTrimming::CharacterEllipsis)?;
     right_actions.Children()?.Append(&status_text)?;
 
-    // Persistent HEVC / Dolby codec warning button — visible whenever required Microsoft
-    // Store extensions are missing. Clicking opens the Store page or codec settings.
-    let codec_warning_btn = mxc::Button::new()?;
-    codec_warning_btn.SetWidth(34.0)?;
-    codec_warning_btn.SetHeight(34.0)?;
-    codec_warning_btn.SetPadding(mux::Thickness {
-        Left: 0.0,
-        Top: 0.0,
-        Right: 0.0,
-        Bottom: 0.0,
-    })?;
-    codec_warning_btn.SetCornerRadius(corner_radius(8.0))?;
-    codec_warning_btn.SetBackground(&solid_brush(WARNING_ACCENT)?)?;
-    codec_warning_btn.SetBorderThickness(mux::Thickness {
-        Left: 0.0,
-        Top: 0.0,
-        Right: 0.0,
-        Bottom: 0.0,
-    })?;
-    codec_warning_btn.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
-    if let Ok(warn_icon) = mxc::SymbolIcon::CreateInstanceWithSymbol(mxc::Symbol::Important) {
-        let _ = warn_icon.SetForeground(&solid_brush(WARNING_TEXT_DARK)?);
-        let _ = codec_warning_btn.SetContent(&warn_icon);
-    }
-    set_accessibility(
-        &codec_warning_btn,
-        "Missing HEVC codec — install from Microsoft Store",
-        "HEVC Video Extension missing! Click to install from Microsoft Store",
-    );
-    codec_warning_btn.SetVisibility(mux::Visibility::Collapsed)?;
-    let store_codec = Arc::clone(store);
-    let codec_handler = mux::RoutedEventHandler::new(move |_s, _a| {
-        let codecs = player::codec_support();
-        if !codecs.hevc {
-            let _ = open_uri(player::MS_STORE_HEVC_URL);
-        } else if !codecs.dolby_audio() {
-            let _ = open_uri(player::MS_STORE_DOLBY_URL);
-        } else {
-            store_codec.dispatch(AppAction::SetView(View::Settings));
-        }
-        Ok(())
-    });
-    codec_warning_btn.Click(&codec_handler)?;
-    right_actions.Children()?.Append(&codec_warning_btn)?;
-
     let acct_btn = fluent_icon_button(
         mxc::Symbol::Contact,
         34.0,
@@ -721,7 +667,7 @@ fn build_shell(
     // Left slim vertical rail (Windows 11 Media Player / Stremio icon rail without harsh edges)
     let rail_host = mxc::Border::new()?;
     rail_host.SetWidth(80.0)?;
-    rail_host.SetBackground(&solid_brush(SURFACE_RAIL)?)?;
+    rail_host.SetBackground(&surface_brush(SURFACE_RAIL)?)?;
     mxc::Grid::SetColumn(&rail_host, 0)?;
 
     let rail_grid = mxc::Grid::new()?;
@@ -832,7 +778,6 @@ fn build_shell(
         error_bar,
         status_text,
         search_box,
-        codec_warning_btn,
         dispatcher_queue,
     ))
 }
@@ -889,7 +834,7 @@ fn rail_button(
         Bottom: 6.0,
     })?;
     btn.SetCornerRadius(corner_radius(6.0))?;
-    btn.SetBackground(&solid_brush(if is_active {
+    btn.SetBackground(&surface_brush(if is_active {
         STREMIO_PURPLE_SOFT
     } else {
         SURFACE_TRANSPARENT
@@ -1019,8 +964,10 @@ fn render_state(state: AppState) -> Result<()> {
                 })?);
             let _ = handles
                 .top_bar_border
-                .SetBackground(&solid_brush(SURFACE_TOPBAR)?);
-            let _ = handles.rail_host.SetBackground(&solid_brush(SURFACE_RAIL)?);
+                .SetBackground(&surface_brush(SURFACE_TOPBAR)?);
+            let _ = handles
+                .rail_host
+                .SetBackground(&surface_brush(SURFACE_RAIL)?);
             let _ = handles
                 .brand_title
                 .SetForeground(&solid_brush(TEXT_PRIMARY)?);
@@ -1106,20 +1053,10 @@ fn render_state(state: AppState) -> Result<()> {
         };
         let _ = handles
             .top_bar_border
-            .SetBackground(&solid_brush(topbar_bg)?);
+            .SetBackground(&surface_brush(topbar_bg)?);
         let _ = handles.brand_title.SetForeground(&solid_brush(title_fg)?);
         let _ = handles.title_bar.SetRequestedTheme(bar_theme);
         let _ = handles.back_btn.SetRequestedTheme(bar_theme);
-
-        // Show/hide the persistent top-bar codec warning button based on installed codecs.
-        let codecs = player::codec_support();
-        let _ = handles.codec_warning_btn.SetVisibility(
-            if codecs.missing_required_codecs() && !is_fs {
-                mux::Visibility::Visible
-            } else {
-                mux::Visibility::Collapsed
-            },
-        );
 
         if let Some(err) = &state.error {
             let _ = handles.error_bar.SetMessage(&h(err));
@@ -1167,7 +1104,7 @@ fn render_state(state: AppState) -> Result<()> {
             .backdrop
             .as_ref()
             .map(|b| b.style())
-            .unwrap_or(MicaStyle::BaseAlt);
+            .unwrap_or(MicaStyle::Acrylic);
 
         let page = match state.active_view {
             View::Board => build_board_page(&state, &handles.store)?,
@@ -1225,17 +1162,6 @@ fn build_board_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIEl
         Right: 28.0,
         Bottom: 28.0,
     })?;
-
-    // Prominent Windows 11 codec setup banner whenever HEVC or Dolby Audio extensions are missing.
-    // When HEVC is missing the banner is non-dismissible; Dolby-only warnings can be dismissed.
-    let codecs = player::codec_support();
-    let show_codec_banner = codecs.missing_required_codecs()
-        && (!codecs.hevc || !BOARD_CODEC_BANNER_DISMISSED.load(Ordering::Relaxed));
-    if show_codec_banner {
-        stack
-            .Children()?
-            .Append(&build_board_codec_warning_banner(&codecs, store)?)?;
-    }
 
     // Top Continue Watching landscape row (signature default Stremio Board section):
     // only show in-progress, unwatched items.
@@ -1326,7 +1252,7 @@ fn build_continue_card(item: &LibraryItem, store: &Arc<AppStore>) -> Result<mux:
         Right: 0.0,
         Bottom: 0.0,
     })?;
-    btn.SetBackground(&solid_brush(SURFACE_CARD)?)?;
+    btn.SetBackground(&surface_brush(SURFACE_CARD)?)?;
     btn.SetBorderThickness(mux::Thickness {
         Left: 0.0,
         Top: 0.0,
@@ -1357,7 +1283,7 @@ fn build_continue_card(item: &LibraryItem, store: &Arc<AppStore>) -> Result<mux:
     play_badge.SetWidth(40.0)?;
     play_badge.SetHeight(40.0)?;
     play_badge.SetCornerRadius(corner_radius(20.0))?;
-    play_badge.SetBackground(&solid_brush(0xCC_14_14_20)?)?;
+    play_badge.SetBackground(&surface_brush(0xCC_14_14_20)?)?;
     play_badge.SetHorizontalAlignment(mux::HorizontalAlignment::Center)?;
     play_badge.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
     play_badge.SetChild(&mxc::SymbolIcon::CreateInstanceWithSymbol(
@@ -1761,7 +1687,7 @@ fn build_discover_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::U
 
     // Right: Default Stremio Live Meta Preview Sidebar
     let preview_border = mxc::Border::new()?;
-    preview_border.SetBackground(&solid_brush(SURFACE_RAIL)?)?;
+    preview_border.SetBackground(&surface_brush(SURFACE_RAIL)?)?;
     preview_border.SetBorderBrush(&solid_brush(BORDER_SUBTLE)?)?;
     preview_border.SetBorderThickness(mux::Thickness {
         Left: 1.0,
@@ -2165,7 +2091,7 @@ fn build_addons_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
             Right: 14.0,
             Bottom: 7.0,
         })?;
-        sub_addon_btn.SetBackground(&solid_brush(SURFACE_CARD_ELEVATED)?)?;
+        sub_addon_btn.SetBackground(&surface_brush(SURFACE_CARD_ELEVATED)?)?;
         sub_addon_btn.SetBorderThickness(mux::Thickness {
             Left: 0.0,
             Top: 0.0,
@@ -2389,7 +2315,7 @@ fn build_detail_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
         }
     }
     let scrim = mxc::Border::new()?;
-    scrim.SetBackground(&solid_brush(SURFACE_HERO_SCRIM)?)?;
+    scrim.SetBackground(&surface_brush(SURFACE_HERO_SCRIM)?)?;
     root.Children()?.Append(&scrim)?;
 
     // Classic Stremio 2-column split: Left Meta & Episodes (~56%) | Right Streams (~44%)
@@ -2490,7 +2416,7 @@ fn build_detail_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
         genre_row.SetSpacing(6.0)?;
         for g in meta.genres.iter().take(5) {
             let pill = mxc::Border::new()?;
-            pill.SetBackground(&solid_brush(SURFACE_CARD_ELEVATED)?)?;
+            pill.SetBackground(&surface_brush(SURFACE_CARD_ELEVATED)?)?;
             pill.SetBorderBrush(&solid_brush(BORDER_SUBTLE)?)?;
             pill.SetBorderThickness(mux::Thickness {
                 Left: 1.0,
@@ -2628,7 +2554,7 @@ fn build_detail_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
             Right: 14.0,
             Bottom: 8.0,
         })?;
-        reset_btn.SetBackground(&solid_brush(SURFACE_CARD)?)?;
+        reset_btn.SetBackground(&surface_brush(SURFACE_CARD)?)?;
         reset_btn.SetBorderThickness(mux::Thickness {
             Left: 0.0,
             Top: 0.0,
@@ -2662,7 +2588,7 @@ fn build_detail_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
             Right: 14.0,
             Bottom: 8.0,
         })?;
-        tr_btn.SetBackground(&solid_brush(SURFACE_CARD_ELEVATED)?)?;
+        tr_btn.SetBackground(&surface_brush(SURFACE_CARD_ELEVATED)?)?;
         tr_btn.SetBorderThickness(mux::Thickness {
             Left: 0.0,
             Top: 0.0,
@@ -2760,7 +2686,7 @@ fn build_detail_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
                 Right: 12.0,
                 Bottom: 10.0,
             })?;
-            ep_btn.SetBackground(&solid_brush(if is_selected {
+            ep_btn.SetBackground(&surface_brush(if is_selected {
                 SURFACE_CARD_ACTIVE
             } else {
                 SURFACE_CARD
@@ -2859,7 +2785,7 @@ fn build_detail_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
 
     // RIGHT COLUMN: Default Stremio Streams Side Panel
     let right_border = mxc::Border::new()?;
-    right_border.SetBackground(&solid_brush(SURFACE_RAIL)?)?;
+    right_border.SetBackground(&surface_brush(SURFACE_RAIL)?)?;
     right_border.SetBorderBrush(&solid_brush(BORDER_SUBTLE)?)?;
     right_border.SetBorderThickness(mux::Thickness {
         Left: 1.0,
@@ -3099,7 +3025,7 @@ fn build_player_page(
     // Row 1: Sleek docked Windows 11 Media Player bottom control deck (98px height)
     let deck = mxc::Border::new()?;
     deck.SetHeight(98.0)?;
-    deck.SetBackground(&solid_brush(SURFACE_PLAYER_DECK)?)?;
+    deck.SetBackground(&surface_brush(SURFACE_PLAYER_DECK)?)?;
     deck.SetBorderBrush(&solid_brush(BORDER_SUBTLE)?)?;
     deck.SetBorderThickness(mux::Thickness {
         Left: 0.0,
@@ -3478,7 +3404,7 @@ fn build_player_page(
     sub_btn.Click(&sub_handler)?;
     right_row.Children()?.Append(&sub_btn)?;
 
-    if let Some(uri) = launch_uri {
+    if let Some(uri) = launch_uri.clone() {
         let ext_btn = fluent_icon_button(
             mxc::Symbol::OpenWith,
             36.0,
@@ -3536,6 +3462,12 @@ fn build_player_page(
             KeyboardAccelerator,
             KeyboardAcceleratorInvokedEventArgs,
         >::new(move |_sender, args| {
+            if overlay::close_menu_if_open() {
+                if let Some(args) = args {
+                    let _ = args.SetHandled(true);
+                }
+                return Ok(());
+            }
             let exited_fs = UI.with(|ui| {
                 ui.borrow()
                     .as_ref()
@@ -3570,8 +3502,18 @@ fn build_player_page(
     let poller_alive = Arc::new(AtomicBool::new(true));
     let alive_flag = Arc::clone(&poller_alive);
     let initial_synced = resume_seconds.unwrap_or(0.0).floor() as u64;
+    let has_next_episode = match (&state.selected_meta, &state.selected_video_id) {
+        (Some(meta), Some(vid)) => meta.next_episode(vid).is_some(),
+        _ => false,
+    };
     overlay::set_exit_fullscreen_handler(exit_fullscreen_from_overlay);
-    overlay::set_title(title_str);
+    overlay::set_next_episode_handler(next_episode_from_overlay);
+    overlay::set_player_context(
+        title_str,
+        state.selected_subtitles.clone(),
+        has_next_episode,
+        launch_uri,
+    );
     PLAYER_UI.with(|slot| {
         *slot.borrow_mut() = Some(PlayerUiHandles {
             video_stage: video_stage.clone(),
@@ -3650,6 +3592,27 @@ fn exit_fullscreen_from_overlay() {
     if exited {
         IS_FULLSCREEN.store(false, Ordering::SeqCst);
         force_rerender_current_page();
+    }
+}
+
+/// Next-episode callback for the fullscreen overlay bar's Next button.
+fn next_episode_from_overlay() {
+    let target = PLAYER_UI.with(|slot| {
+        let guard = slot.borrow();
+        let ui = guard.as_ref()?;
+        let meta = ui.active_meta.as_ref()?;
+        let vid = ui.active_video_id.as_deref()?;
+        let next_ep = meta.next_episode(vid)?;
+        let media_type = meta.r#type.clone().unwrap_or_else(|| "series".to_string());
+        Some((Arc::clone(&ui.store), media_type, next_ep.id.clone()))
+    });
+    if let Some((store, r#type, video_id)) = target {
+        flush_playback_progress();
+        PLAYER_UI.with(|slot| *slot.borrow_mut() = None);
+        player::shutdown();
+        overlay::hide_all();
+        store.dispatch(AppAction::ClosePlayer);
+        store.dispatch(AppAction::SelectEpisode { r#type, video_id });
     }
 }
 
@@ -3736,7 +3699,9 @@ fn tick_player_ui() {
             let bar_active = overlay::bar_input_elapsed()
                 .map(|e| e < std::time::Duration::from_secs(3))
                 .unwrap_or(false);
-            let idle = ui.last_input.elapsed() >= std::time::Duration::from_secs(3) && !bar_active;
+            let idle = ui.last_input.elapsed() >= std::time::Duration::from_secs(3)
+                && !bar_active
+                && !overlay::is_menu_open();
             overlay::set_bar_visible(!is_playing || !idle);
             overlay::sync_to_client_area();
             overlay::update_progress(pos, dur, is_playing);
@@ -3977,161 +3942,9 @@ fn force_rerender_current_page() {
     }
 }
 
-fn build_board_codec_warning_banner(
-    codecs: &player::CodecSupport,
-    store: &Arc<AppStore>,
-) -> Result<mux::UIElement> {
-    let outer = mxc::Border::new()?;
-    outer.SetBackground(&solid_brush(WARNING_SURFACE)?)?;
-    outer.SetBorderBrush(&solid_brush(WARNING_BORDER)?)?;
-    outer.SetBorderThickness(mux::Thickness {
-        Left: 6.0,
-        Top: 2.0,
-        Right: 2.0,
-        Bottom: 2.0,
-    })?;
-    outer.SetCornerRadius(corner_radius(12.0))?;
-    outer.SetPadding(mux::Thickness {
-        Left: 28.0,
-        Top: 22.0,
-        Right: 28.0,
-        Bottom: 22.0,
-    })?;
-    outer.SetMargin(mux::Thickness {
-        Left: 0.0,
-        Top: 0.0,
-        Right: 0.0,
-        Bottom: 16.0,
-    })?;
-
-    let stack = mxc::StackPanel::new()?;
-    stack.SetSpacing(14.0)?;
-
-    let heading_row = mxc::StackPanel::new()?;
-    heading_row.SetOrientation(mxc::Orientation::Horizontal)?;
-    heading_row.SetSpacing(14.0)?;
-    heading_row.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
-
-    let warn_icon = mxc::SymbolIcon::CreateInstanceWithSymbol(mxc::Symbol::Important)?;
-    warn_icon.SetForeground(&solid_brush(WARNING_ACCENT)?)?;
-    let _ = warn_icon.SetWidth(28.0);
-    let _ = warn_icon.SetHeight(28.0);
-    heading_row.Children()?.Append(&warn_icon)?;
-
-    let heading_text = if !codecs.hevc && !codecs.dolby_audio() {
-        "VIDEO WILL NOT PLAY — Install HEVC & Dolby Audio from Microsoft Store"
-    } else if !codecs.hevc {
-        "VIDEO WILL NOT PLAY — Install HEVC Video Extension from Microsoft Store"
-    } else {
-        "NO SURROUND SOUND — Install Dolby Audio Extension from Microsoft Store"
-    };
-    let heading_tb = styled_text(heading_text, 20.0, WARNING_ACCENT, Some(FONT_BOLD))?;
-    heading_tb.SetTextWrapping(mux::TextWrapping::WrapWholeWords)?;
-    heading_row.Children()?.Append(&heading_tb)?;
-    stack.Children()?.Append(&heading_row)?;
-
-    let body_text = if !codecs.hevc && !codecs.dolby_audio() {
-        "Windows 11 does NOT include HEVC (H.265) or Dolby Digital codecs. The vast majority of 4K, HDR, and modern 1080p streams on Stremio use HEVC and will NOT play until you install Microsoft's free HEVC Video Extensions from the Microsoft Store. Dolby 5.1 surround audio also needs a separate free extension on Windows 11 24H2+. Installation takes under a minute."
-    } else if !codecs.hevc {
-        "The HEVC (H.265) codec is NOT installed on this PC. Most 4K HDR and modern 1080p Stremio streams use HEVC and WILL NOT PLAY without it. Install Microsoft's free HEVC Video Extensions from the Microsoft Store — it takes under a minute and unlocks all 4K/HDR content."
-    } else {
-        "Windows 11 24H2+ removed built-in Dolby Digital (AC-3/E-AC-3) decoding. Streams with 5.1 surround sound will play WITHOUT AUDIO until you install the free Dolby Audio extension from the Microsoft Store, or switch to an AAC/Stereo track."
-    };
-    let body_tb = styled_text(body_text, 15.0, TEXT_PRIMARY, None)?;
-    body_tb.SetTextWrapping(mux::TextWrapping::WrapWholeWords)?;
-    stack.Children()?.Append(&body_tb)?;
-
-    let actions = mxc::StackPanel::new()?;
-    actions.SetOrientation(mxc::Orientation::Horizontal)?;
-    actions.SetSpacing(10.0)?;
-    actions.SetMargin(mux::Thickness {
-        Left: 0.0,
-        Top: 2.0,
-        Right: 0.0,
-        Bottom: 0.0,
-    })?;
-
-    if !codecs.hevc {
-        let hevc_btn = warning_accent_button("Install HEVC (Microsoft Store)")?;
-        let hevc_handler = mux::RoutedEventHandler::new(move |_s, _a| {
-            let _ = open_uri(player::MS_STORE_HEVC_URL);
-            Ok(())
-        });
-        hevc_btn.Click(&hevc_handler)?;
-        actions.Children()?.Append(&hevc_btn)?;
-
-        let oem_btn = mxc::Button::new()?;
-        oem_btn.SetContent(&text_content("HEVC (Device Manufacturer)")?)?;
-        oem_btn.SetCornerRadius(corner_radius(6.0))?;
-        let oem_handler = mux::RoutedEventHandler::new(move |_s, _a| {
-            let _ = open_uri(player::MS_STORE_HEVC_OEM_URL);
-            Ok(())
-        });
-        oem_btn.Click(&oem_handler)?;
-        actions.Children()?.Append(&oem_btn)?;
-    }
-
-    if !codecs.dolby_audio() {
-        let dolby_btn = if codecs.hevc {
-            warning_accent_button("Dolby Audio (Microsoft Store)")?
-        } else {
-            let btn = mxc::Button::new()?;
-            btn.SetContent(&text_content("Dolby Audio (Microsoft Store)")?)?;
-            btn.SetCornerRadius(corner_radius(6.0))?;
-            btn
-        };
-        let dolby_handler = mux::RoutedEventHandler::new(move |_s, _a| {
-            let _ = open_uri(player::MS_STORE_DOLBY_URL);
-            Ok(())
-        });
-        dolby_btn.Click(&dolby_handler)?;
-        actions.Children()?.Append(&dolby_btn)?;
-    }
-
-    let settings_btn = mxc::Button::new()?;
-    settings_btn.SetContent(&text_content("Codec Status")?)?;
-    settings_btn.SetCornerRadius(corner_radius(6.0))?;
-    let store_settings = Arc::clone(store);
-    let settings_handler = mux::RoutedEventHandler::new(move |_s, _a| {
-        store_settings.dispatch(AppAction::SetView(View::Settings));
-        Ok(())
-    });
-    settings_btn.Click(&settings_handler)?;
-    actions.Children()?.Append(&settings_btn)?;
-
-    // Only allow dismissing when HEVC is installed (Dolby-only warning is less critical).
-    // When HEVC is missing the banner stays until the codec is installed.
-    if codecs.hevc {
-        let dismiss_btn = mxc::Button::new()?;
-        dismiss_btn.SetContent(&text_content("Dismiss")?)?;
-        dismiss_btn.SetBackground(&solid_brush(SURFACE_TRANSPARENT)?)?;
-        dismiss_btn.SetBorderThickness(mux::Thickness {
-            Left: 0.0,
-            Top: 0.0,
-            Right: 0.0,
-            Bottom: 0.0,
-        })?;
-        dismiss_btn.SetForeground(&solid_brush(TEXT_SECONDARY)?)?;
-        let dismiss_handler = mux::RoutedEventHandler::new(move |_s, _a| {
-            BOARD_CODEC_BANNER_DISMISSED.store(true, Ordering::SeqCst);
-            force_rerender_current_page();
-            Ok(())
-        });
-        dismiss_btn.Click(&dismiss_handler)?;
-        actions.Children()?.Append(&dismiss_btn)?;
-    }
-
-    stack.Children()?.Append(&actions)?;
-    outer.SetChild(&stack)?;
-    Ok(outer.cast()?)
-}
-
 fn build_settings_codecs_card() -> Result<mux::UIElement> {
     let codecs = player::codec_support();
     let card = surface_card()?;
-    if codecs.missing_required_codecs() {
-        card.SetBorderBrush(&solid_brush(WARNING_BORDER)?)?;
-    }
 
     let stack = mxc::StackPanel::new()?;
     stack.SetSpacing(12.0)?;
@@ -4156,27 +3969,24 @@ fn build_settings_codecs_card() -> Result<mux::UIElement> {
 
     stack.Children()?.Append(&build_codec_status_row(
         "HEVC Video Extensions (H.265 / 4K HDR)",
-        "Required for most 4K HDR and modern 1080p streams",
+        "Optional for other Windows apps (libmpv decodes HEVC built in)",
         codecs.hevc,
-        true,
         player::MS_STORE_HEVC_URL,
         Some(("OEM Version", player::MS_STORE_HEVC_OEM_URL)),
     )?)?;
 
     stack.Children()?.Append(&build_codec_status_row(
         "Dolby Digital Audio (AC-3 / E-AC-3)",
-        "Required for 5.1 & Atmos surround tracks on Windows 11 24H2+",
+        "Optional for other Windows apps (libmpv decodes Dolby built in)",
         codecs.dolby_audio(),
-        true,
         player::MS_STORE_DOLBY_URL,
         None,
     )?)?;
 
     stack.Children()?.Append(&build_codec_status_row(
         "AV1 Video Extension",
-        "Hardware-accelerated next-gen streaming",
+        "Optional for other Windows apps (libmpv decodes AV1 built in)",
         codecs.av1,
-        false,
         player::MS_STORE_AV1_URL,
         None,
     )?)?;
@@ -4185,10 +3995,7 @@ fn build_settings_codecs_card() -> Result<mux::UIElement> {
     recheck_btn.SetContent(&text_content("Re-check Installed Codecs")?)?;
     recheck_btn.SetCornerRadius(corner_radius(6.0))?;
     let recheck_handler = mux::RoutedEventHandler::new(move |_s, _a| {
-        let updated = player::recheck_codecs();
-        if !updated.missing_required_codecs() {
-            BOARD_CODEC_BANNER_DISMISSED.store(false, Ordering::SeqCst);
-        }
+        let _ = player::recheck_codecs();
         force_rerender_current_page();
         Ok(())
     });
@@ -4203,12 +4010,11 @@ fn build_codec_status_row(
     name: &str,
     description: &str,
     installed: bool,
-    required: bool,
     store_url: &'static str,
     secondary_link: Option<(&'static str, &'static str)>,
 ) -> Result<mux::UIElement> {
     let row_card = mxc::Border::new()?;
-    row_card.SetBackground(&solid_brush(SURFACE_CARD_ELEVATED)?)?;
+    row_card.SetBackground(&surface_brush(SURFACE_CARD_ELEVATED)?)?;
     row_card.SetCornerRadius(corner_radius(8.0))?;
     row_card.SetPadding(mux::Thickness {
         Left: 14.0,
@@ -4245,8 +4051,6 @@ fn build_codec_status_row(
         .Append(&styled_text(name, 14.0, TEXT_PRIMARY, Some(FONT_SEMIBOLD))?)?;
     let (badge_label, badge_bg, badge_fg) = if installed {
         ("✓ Installed", STATUS_OK_BG, TEXT_PRIMARY)
-    } else if required {
-        ("⚠ Missing — Required", STATUS_WARN_BG, WARNING_ACCENT)
     } else {
         ("Not Installed", SURFACE_CARD, TEXT_SECONDARY)
     };
@@ -4273,14 +4077,9 @@ fn build_codec_status_row(
             Bottom: 0.0,
         })?;
 
-        let primary = if required {
-            warning_accent_button("Microsoft Store")?
-        } else {
-            let b = mxc::Button::new()?;
-            b.SetContent(&text_content("Microsoft Store")?)?;
-            b.SetCornerRadius(corner_radius(6.0))?;
-            b
-        };
+        let primary = mxc::Button::new()?;
+        primary.SetContent(&text_content("Microsoft Store")?)?;
+        primary.SetCornerRadius(corner_radius(6.0))?;
         let p_handler = mux::RoutedEventHandler::new(move |_s, _a| {
             let _ = open_uri(store_url);
             Ok(())
@@ -4306,31 +4105,6 @@ fn build_codec_status_row(
 
     row_card.SetChild(&grid)?;
     Ok(row_card.cast()?)
-}
-
-fn warning_accent_button(label: &str) -> Result<mxc::Button> {
-    let btn = mxc::Button::new()?;
-    btn.SetContent(&styled_text(
-        label,
-        15.0,
-        WARNING_TEXT_DARK,
-        Some(FONT_BOLD),
-    )?)?;
-    btn.SetCornerRadius(corner_radius(8.0))?;
-    btn.SetPadding(mux::Thickness {
-        Left: 22.0,
-        Top: 12.0,
-        Right: 22.0,
-        Bottom: 12.0,
-    })?;
-    btn.SetBackground(&solid_brush(WARNING_ACCENT)?)?;
-    btn.SetBorderThickness(mux::Thickness {
-        Left: 0.0,
-        Top: 0.0,
-        Right: 0.0,
-        Bottom: 0.0,
-    })?;
-    Ok(btn)
 }
 
 fn set_slider_value(slider: &mxc::Slider, value: f64) -> Result<()> {
@@ -4492,7 +4266,7 @@ fn build_stream_button(
     let btn = mxc::Button::new()?;
     btn.SetHorizontalAlignment(mux::HorizontalAlignment::Stretch)?;
     btn.SetHorizontalContentAlignment(mux::HorizontalAlignment::Left)?;
-    btn.SetBackground(&solid_brush(if is_active {
+    btn.SetBackground(&surface_brush(if is_active {
         SURFACE_CARD_ACTIVE
     } else {
         SURFACE_CARD
@@ -4696,7 +4470,7 @@ fn build_settings_page(
         ];
         for (idx, (value, label)) in stat_items.iter().enumerate() {
             let tile = mxc::Border::new()?;
-            tile.SetBackground(&solid_brush(SURFACE_CARD_ELEVATED)?)?;
+            tile.SetBackground(&surface_brush(SURFACE_CARD_ELEVATED)?)?;
             tile.SetCornerRadius(corner_radius(8.0))?;
             tile.SetPadding(mux::Thickness {
                 Left: 14.0,
@@ -4812,16 +4586,16 @@ fn build_settings_page(
     acct_card.SetChild(&acct_stack)?;
     panel.Children()?.Append(&acct_card)?;
 
-    // 2. Windows 11 Media Codecs (HEVC, Dolby Digital AC-3/E-AC-3, AV1 + MS Store install links)
+    // 2. Playback Engine & Optional System Codecs
     panel.Children()?.Append(&build_settings_codecs_card()?)?;
 
-    // 3. Interface (Windows 11 Native Mica)
+    // 3. Interface (Windows 11 Acrylic & Mica)
     let mica_card = surface_card()?;
     let mica_stack = mxc::StackPanel::new()?;
     mica_stack.SetSpacing(10.0)?;
     mica_stack
         .Children()?
-        .Append(&section_title("Interface  •  Windows 11 Native Mica")?)?;
+        .Append(&section_title("Interface  •  Windows 11 Acrylic & Mica")?)?;
     mica_stack.Children()?.Append(&muted_text(&format!(
         "Active backdrop: {backdrop_label}  •  StremioRS WinUI 3"
     ))?)?;
@@ -4830,9 +4604,10 @@ fn build_settings_page(
     mica_row.SetOrientation(mxc::Orientation::Horizontal)?;
     mica_row.SetSpacing(8.0)?;
 
-    for (style, label, is_alt) in [
-        (MicaStyle::Base, "Mica Base", false),
-        (MicaStyle::BaseAlt, "Mica Alt", true),
+    for (style, label) in [
+        (MicaStyle::Acrylic, "Acrylic"),
+        (MicaStyle::Base, "Mica Base"),
+        (MicaStyle::BaseAlt, "Mica Alt"),
     ] {
         let btn = filter_chip(label, backdrop_style == style)?;
         let store_pref = Arc::clone(store);
@@ -4845,7 +4620,8 @@ fn build_settings_page(
                 }
             });
             store_pref.dispatch(AppAction::UpdatePreferences {
-                mica_alt: Some(is_alt),
+                backdrop: Some(style.to_backdrop()),
+                mica_alt: None,
                 theme: None,
                 streaming_server_url: None,
                 window_size: None,
@@ -4882,6 +4658,7 @@ fn build_settings_page(
         let store_theme = Arc::clone(store);
         let handler = mux::RoutedEventHandler::new(move |_s, _a| {
             store_theme.dispatch(AppAction::UpdatePreferences {
+                backdrop: None,
                 mica_alt: None,
                 theme: Some(pref),
                 streaming_server_url: None,
@@ -4923,6 +4700,7 @@ fn build_settings_page(
     let srv_handler = mux::RoutedEventHandler::new(move |_s, _a| {
         let url = server_box_ref.Text()?.to_string();
         store_srv.dispatch(AppAction::UpdatePreferences {
+            backdrop: None,
             mica_alt: None,
             theme: None,
             streaming_server_url: Some(url),
@@ -4984,7 +4762,7 @@ fn build_poster_card(
         Right: 6.0,
         Bottom: 8.0,
     })?;
-    btn.SetBackground(&solid_brush(if selected {
+    btn.SetBackground(&surface_brush(if selected {
         SURFACE_CARD_ACTIVE
     } else {
         SURFACE_TRANSPARENT
@@ -5127,7 +4905,7 @@ fn account_badge(label: &str, bg: u32, fg: u32) -> Result<mxc::Border> {
 
 fn surface_card() -> Result<mxc::Border> {
     let card = mxc::Border::new()?;
-    card.SetBackground(&solid_brush(SURFACE_CARD)?)?;
+    card.SetBackground(&surface_brush(SURFACE_CARD)?)?;
     card.SetBorderBrush(&solid_brush(BORDER_SUBTLE)?)?;
     card.SetBorderThickness(mux::Thickness {
         Left: 1.0,
@@ -5176,7 +4954,7 @@ fn filter_chip(label: &str, active: bool) -> Result<mxc::Button> {
         Right: 14.0,
         Bottom: 6.0,
     })?;
-    btn.SetBackground(&solid_brush(if active {
+    btn.SetBackground(&surface_brush(if active {
         STREMIO_PURPLE_SOFT
     } else {
         SURFACE_CARD
@@ -5217,6 +4995,61 @@ fn corner_radius(radius: f64) -> mux::CornerRadius {
         TopRight: radius,
         BottomRight: radius,
         BottomLeft: radius,
+    }
+}
+
+fn acrylic_brush(color: u32, tint_opacity: f64, luminosity_opacity: f64) -> Result<mxm::Brush> {
+    let resolved = map_color(color);
+    let a = ((resolved >> 24) & 0xFF) as u8;
+    let r = ((resolved >> 16) & 0xFF) as u8;
+    let g = ((resolved >> 8) & 0xFF) as u8;
+    let b = (resolved & 0xFF) as u8;
+    if let Ok(brush) = mxm::AcrylicBrush::new() {
+        let _ = brush.SetTintColor(windows::UI::Color {
+            A: 255,
+            R: r,
+            G: g,
+            B: b,
+        });
+        let _ = brush.SetTintOpacity(tint_opacity.clamp(0.0, 1.0));
+        if let Ok(lum) =
+            windows::Foundation::PropertyValue::CreateDouble(luminosity_opacity.clamp(0.0, 1.0))
+        {
+            if let Ok(lum_ref) = lum.cast::<windows::Foundation::IReference<f64>>() {
+                let _ = brush.SetTintLuminosityOpacity(&lum_ref);
+            }
+        }
+        let _ = brush.SetFallbackColor(windows::UI::Color {
+            A: a.max(0xCC),
+            R: r,
+            G: g,
+            B: b,
+        });
+        if let Ok(as_brush) = brush.cast::<mxm::Brush>() {
+            return Ok(as_brush);
+        }
+    }
+    Ok(solid_brush(color)?.cast::<mxm::Brush>()?)
+}
+
+fn surface_brush(color: u32) -> Result<mxm::Brush> {
+    let light = crate::theme::is_light();
+    let params = match color {
+        SURFACE_TOPBAR => Some(if light { (0.48, 0.72) } else { (0.42, 0.62) }),
+        SURFACE_RAIL => Some(if light { (0.56, 0.78) } else { (0.50, 0.68) }),
+        SURFACE_CARD => Some(if light { (0.64, 0.84) } else { (0.58, 0.72) }),
+        SURFACE_CARD_ELEVATED => Some(if light { (0.72, 0.88) } else { (0.66, 0.76) }),
+        SURFACE_CARD_ACTIVE => Some(if light { (0.42, 0.72) } else { (0.48, 0.66) }),
+        SURFACE_HERO_SCRIM => Some(if light { (0.68, 0.74) } else { (0.68, 0.72) }),
+        SURFACE_PLAYER_DECK | 0xE6_0A_0A_0E => Some((0.72, 0.76)),
+        0xCC_14_14_20 => Some((0.60, 0.66)),
+        STREMIO_PURPLE_SOFT => Some(if light { (0.34, 0.72) } else { (0.36, 0.62) }),
+        _ => None,
+    };
+    if let Some((tint_opacity, luminosity_opacity)) = params {
+        acrylic_brush(color, tint_opacity, luminosity_opacity)
+    } else {
+        Ok(solid_brush(color)?.cast::<mxm::Brush>()?)
     }
 }
 

@@ -3,7 +3,8 @@ use crate::catalog::{Catalog, CatalogItem};
 use crate::library::{now_iso8601_utc, LibraryItem};
 use crate::meta::{parse_stremio_protocol_uri, MetaDetail, Stream, Subtitle};
 use crate::storage::{
-    default_state_path, load_state, save_state, AppPreferences, PersistedState, ThemePreference,
+    default_state_path, load_state, save_state, AppPreferences, BackdropPreference, PersistedState,
+    ThemePreference,
 };
 use crate::stremio_api::{StremioApiClient, StremioCredentials};
 use anyhow::Result;
@@ -310,6 +311,7 @@ pub enum AppAction {
         uri: String,
     },
     UpdatePreferences {
+        backdrop: Option<BackdropPreference>,
         mica_alt: Option<bool>,
         theme: Option<ThemePreference>,
         streaming_server_url: Option<String>,
@@ -509,6 +511,7 @@ impl AppStore {
                 }
             }
             AppAction::UpdatePreferences {
+                backdrop,
                 mica_alt,
                 theme,
                 streaming_server_url,
@@ -516,8 +519,20 @@ impl AppStore {
             } => {
                 let mut ui_dirty = false;
                 self.update_status(|s| {
+                    if let Some(b) = backdrop {
+                        s.preferences.backdrop = b;
+                        s.preferences.mica_alt = matches!(b, BackdropPreference::MicaAlt);
+                        ui_dirty = true;
+                    }
                     if let Some(alt) = mica_alt {
                         s.preferences.mica_alt = alt;
+                        if backdrop.is_none() {
+                            s.preferences.backdrop = if alt {
+                                BackdropPreference::MicaAlt
+                            } else {
+                                BackdropPreference::MicaBase
+                            };
+                        }
                         ui_dirty = true;
                     }
                     if let Some(theme) = theme {

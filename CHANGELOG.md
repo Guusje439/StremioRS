@@ -26,7 +26,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Complete GitHub project scaffolding (`AGENTS.md`, `LICENSE`, `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, issue/PR templates, Dependabot, PR CI, and tagged Release workflow).
 
 ### Changed
-- Replaced the Windows Media Foundation + DirectX 12 player with **libmpv**: WMF could not decode the target streams (Dolby TrueHD audio, 10-bit HDR HEVC) and its frame-server mode broke audio rendering entirely.
+- Replaced the legacy system player backend with **libmpv**: the previous pipeline could not decode the target streams (Dolby TrueHD audio, 10-bit HDR HEVC) and its frame-server mode broke audio rendering entirely.
 - Unified single `48px` Windows 11 title bar across all windowed views (including Player) so the Back button stays aligned and never duplicates; player deck uses a borderless `98px` Windows 11 Media Player layout over a pure `#000000` mathematically centered cinema stage.
 - Fullscreen now uses the `AppWindow` FullScreen presenter with paired `ExtendsContentIntoTitleBar` toggling, `DWMWCP_DONOTROUND`, and `DWMWA_COLOR_NONE` borderless chrome so video is full-bleed with sharp 90° corners.
 - Bound `Window::SetTitleBar` directly to the top bar container so `Search or paste link` and title bar buttons stay clickable while empty areas drag and snap cleanly.
@@ -45,7 +45,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `combase.dll` (`0xC0000005`) shutdown crash by explicitly releasing thread-local WinUI/WinRT COM handles (including overlay Direct2D/WIC resources) before `Application::Start` / `MddBootstrapShutdown` teardown.
 - `RefCell` re-entrancy panic when programmatically syncing the seek slider (`SYNCING_SEEK` atomic guard).
 - Packaged MSIX bootstrap crash by skipping unpackaged `MddBootstrapInitialize2` when `GetCurrentPackageFullName` detects MSIX identity.
-- Silent audio with WMF frame-server mode (`SetIsVideoFrameServerEnabled`) — root cause of the original no-audio bug; the libmpv backend eliminates the entire class of WMF codec/renderer issues.
+- Silent audio with the legacy frame-server video pipeline — root cause of the original no-audio bug; the libmpv backend eliminates the entire class of system codec/renderer issues.
 
 ## [0.1.0] - 2026-12-23
 

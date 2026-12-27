@@ -296,7 +296,7 @@ impl Stream {
         None
     }
 
-    /// Returns a direct HTTP(S) media URL suitable for embedded Windows Media Foundation playback,
+    /// Returns a direct HTTP(S) media URL suitable for embedded libmpv playback,
     /// including routing `infoHash` torrent streams through a local Stremio streaming server when configured.
     pub fn embedded_playback_url(&self, streaming_server_url: Option<&str>) -> Option<String> {
         if let Some(url) = &self.url {

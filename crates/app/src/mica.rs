@@ -2,6 +2,7 @@ use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicU32, Ordering};
+use stremio_core_rs::BackdropPreference;
 use windows::core::{
     IInspectable, IInspectableVtbl, IUnknown, IUnknownVtbl, Interface, RawPtr, Result, GUID,
     HRESULT, HSTRING, PCWSTR,
@@ -37,6 +38,7 @@ use windows_app::Microsoft::UI::Xaml::{
 const DWMWA_BORDER_COLOR: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(34);
 const DWMWA_SYSTEMBACKDROP_TYPE: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(38);
 const DWMSBT_MAINWINDOW: i32 = 2; // Mica
+const DWMSBT_TRANSIENTWINDOW: i32 = 3; // Acrylic
 const DWMSBT_TABBEDWINDOW: i32 = 4; // Mica Alt
 const DWMWCP_DEFAULT: i32 = 0;
 const DWMWCP_DONOTROUND: i32 = 1;
@@ -45,28 +47,38 @@ const DWMWA_COLOR_DEFAULT: u32 = 0xFFFFFFFF;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum MicaStyle {
+    Acrylic,
     Base,
     BaseAlt,
 }
 
 impl MicaStyle {
-    pub fn from_alt_flag(mica_alt: bool) -> Self {
-        if mica_alt {
-            MicaStyle::BaseAlt
-        } else {
-            MicaStyle::Base
+    pub fn from_backdrop(pref: BackdropPreference) -> Self {
+        match pref {
+            BackdropPreference::Acrylic => MicaStyle::Acrylic,
+            BackdropPreference::MicaBase => MicaStyle::Base,
+            BackdropPreference::MicaAlt => MicaStyle::BaseAlt,
+        }
+    }
+
+    pub fn to_backdrop(self) -> BackdropPreference {
+        match self {
+            MicaStyle::Acrylic => BackdropPreference::Acrylic,
+            MicaStyle::Base => BackdropPreference::MicaBase,
+            MicaStyle::BaseAlt => BackdropPreference::MicaAlt,
         }
     }
 
     fn to_kind(self) -> MicaKind {
         match self {
-            MicaStyle::Base => MicaKind::Base,
             MicaStyle::BaseAlt => MicaKind::BaseAlt,
+            MicaStyle::Base | MicaStyle::Acrylic => MicaKind::Base,
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
+            MicaStyle::Acrylic => "Windows 11 Acrylic",
             MicaStyle::Base => "Windows 11 Mica",
             MicaStyle::BaseAlt => "Windows 11 Mica Alt",
         }
@@ -82,7 +94,8 @@ enum ActiveController {
 pub struct BackdropController {
     _dispatcher_queue_controller: Option<DispatcherQueueController>,
     controller: ActiveController,
-    _config: Option<SystemBackdropConfiguration>,
+    config: Option<SystemBackdropConfiguration>,
+    target: Option<ICompositionSupportsSystemBackdrop>,
     style: MicaStyle,
     label: &'static str,
 }
@@ -96,58 +109,19 @@ impl BackdropController {
 
         let dispatcher_queue_controller = ensure_system_dispatcher_queue();
         let target = window.cast::<ICompositionSupportsSystemBackdrop>()?;
+        let config = SystemBackdropConfiguration::new()?;
+        config.SetIsInputActive(true)?;
+        config.SetTheme(backdrop_theme())?;
+        wire_activation(window, &config)?;
 
-        if MicaController::IsSupported().unwrap_or(false) {
-            let config = SystemBackdropConfiguration::new()?;
-            config.SetIsInputActive(true)?;
-            config.SetTheme(backdrop_theme())?;
-            wire_activation(window, &config)?;
-
-            let mica = MicaController::new()?;
-            let _ = mica.SetKind(style.to_kind());
-            mica.AddSystemBackdropTarget(&target)?;
-            mica.SetSystemBackdropConfiguration(&config)?;
-
-            tracing::info!("Attached WinUI 3 {}", style.label());
-            return Ok(Self {
-                _dispatcher_queue_controller: dispatcher_queue_controller,
-                controller: ActiveController::Mica(mica),
-                _config: Some(config),
-                style,
-                label: style.label(),
-            });
-        }
-
-        if DesktopAcrylicController::IsSupported().unwrap_or(false) {
-            let config = SystemBackdropConfiguration::new()?;
-            config.SetIsInputActive(true)?;
-            config.SetTheme(backdrop_theme())?;
-            wire_activation(window, &config)?;
-
-            let acrylic = DesktopAcrylicController::new()?;
-            acrylic.AddSystemBackdropTarget(&target)?;
-            acrylic.SetSystemBackdropConfiguration(&config)?;
-
-            tracing::info!("Mica unsupported; attached WinUI 3 Desktop Acrylic");
-            return Ok(Self {
-                _dispatcher_queue_controller: dispatcher_queue_controller,
-                controller: ActiveController::Acrylic(acrylic),
-                _config: Some(config),
-                style,
-                label: "Desktop Acrylic (Fallback)",
-            });
-        }
-
-        if let Some(hwnd) = hwnd {
-            apply_dwm_mica_fallback(hwnd, style);
-        }
-
+        let (controller, label) = attach_controller(style, &target, &config, hwnd);
         Ok(Self {
             _dispatcher_queue_controller: dispatcher_queue_controller,
-            controller: ActiveController::DwmOnly,
-            _config: None,
+            controller,
+            config: Some(config),
+            target: Some(target),
             style,
-            label: "DWM Mica (Fallback)",
+            label,
         })
     }
 
@@ -158,8 +132,11 @@ impl BackdropController {
         } else {
             SystemBackdropTheme::Light
         };
-        if let Some(config) = self._config.as_ref() {
+        if let Some(config) = self.config.as_ref() {
             let _ = config.SetTheme(theme);
+        }
+        if let ActiveController::Acrylic(acrylic) = &self.controller {
+            apply_acrylic_tint(acrylic, dark);
         }
         if let Some(hwnd) = window_hwnd(window) {
             apply_dark_dwm_chrome(hwnd);
@@ -170,18 +147,38 @@ impl BackdropController {
     }
 
     pub fn set_style(&mut self, style: MicaStyle, window: &Window) -> Result<()> {
+        if self.style == style {
+            return Ok(());
+        }
         self.style = style;
-        match &self.controller {
-            ActiveController::Mica(mica) => {
+        let hwnd = window_hwnd(window);
+
+        if style != MicaStyle::Acrylic {
+            if let ActiveController::Mica(mica) = &self.controller {
                 mica.SetKind(style.to_kind())?;
                 self.label = style.label();
+                return Ok(());
             }
-            ActiveController::Acrylic(_) => {}
-            ActiveController::DwmOnly => {
-                if let Some(hwnd) = window_hwnd(window) {
-                    apply_dwm_mica_fallback(hwnd, style);
-                }
+        }
+
+        match &self.controller {
+            ActiveController::Mica(mica) => {
+                let _ = mica.Close();
             }
+            ActiveController::Acrylic(acrylic) => {
+                let _ = acrylic.Close();
+            }
+            ActiveController::DwmOnly => {}
+        }
+
+        if let (Some(target), Some(config)) = (self.target.as_ref(), self.config.as_ref()) {
+            let (controller, label) = attach_controller(style, target, config, hwnd);
+            self.controller = controller;
+            self.label = label;
+        } else if let Some(hwnd) = hwnd {
+            apply_dwm_mica_fallback(hwnd, style);
+            self.controller = ActiveController::DwmOnly;
+            self.label = style.label();
         }
         Ok(())
     }
@@ -204,6 +201,104 @@ impl BackdropController {
             }
             ActiveController::DwmOnly => {}
         }
+        self.controller = ActiveController::DwmOnly;
+        self.target = None;
+        self.config = None;
+    }
+}
+
+fn attach_controller(
+    style: MicaStyle,
+    target: &ICompositionSupportsSystemBackdrop,
+    config: &SystemBackdropConfiguration,
+    hwnd: Option<HWND>,
+) -> (ActiveController, &'static str) {
+    let dark = !crate::theme::is_light();
+    if style == MicaStyle::Acrylic {
+        if DesktopAcrylicController::IsSupported().unwrap_or(false) {
+            if let Ok(acrylic) = DesktopAcrylicController::new() {
+                apply_acrylic_tint(&acrylic, dark);
+                if acrylic.AddSystemBackdropTarget(target).is_ok()
+                    && acrylic.SetSystemBackdropConfiguration(config).is_ok()
+                {
+                    tracing::info!("Attached WinUI 3 Windows 11 Acrylic");
+                    return (ActiveController::Acrylic(acrylic), style.label());
+                }
+                let _ = acrylic.Close();
+            }
+        }
+        if let Some(hwnd) = hwnd {
+            apply_dwm_mica_fallback(hwnd, style);
+        }
+        return (ActiveController::DwmOnly, "DWM Acrylic (Fallback)");
+    }
+
+    if MicaController::IsSupported().unwrap_or(false) {
+        if let Ok(mica) = MicaController::new() {
+            let _ = mica.SetKind(style.to_kind());
+            if mica.AddSystemBackdropTarget(target).is_ok()
+                && mica.SetSystemBackdropConfiguration(config).is_ok()
+            {
+                tracing::info!("Attached WinUI 3 {}", style.label());
+                return (ActiveController::Mica(mica), style.label());
+            }
+            let _ = mica.Close();
+        }
+    }
+
+    if DesktopAcrylicController::IsSupported().unwrap_or(false) {
+        if let Ok(acrylic) = DesktopAcrylicController::new() {
+            apply_acrylic_tint(&acrylic, dark);
+            if acrylic.AddSystemBackdropTarget(target).is_ok()
+                && acrylic.SetSystemBackdropConfiguration(config).is_ok()
+            {
+                tracing::info!("Mica unsupported; attached WinUI 3 Desktop Acrylic");
+                return (
+                    ActiveController::Acrylic(acrylic),
+                    "Desktop Acrylic (Fallback)",
+                );
+            }
+            let _ = acrylic.Close();
+        }
+    }
+
+    if let Some(hwnd) = hwnd {
+        apply_dwm_mica_fallback(hwnd, style);
+    }
+    (ActiveController::DwmOnly, "DWM Mica (Fallback)")
+}
+
+fn apply_acrylic_tint(acrylic: &DesktopAcrylicController, dark: bool) {
+    if dark {
+        let _ = acrylic.SetTintColor(Color {
+            A: 255,
+            R: 18,
+            G: 18,
+            B: 26,
+        });
+        let _ = acrylic.SetTintOpacity(0.55);
+        let _ = acrylic.SetLuminosityOpacity(0.76);
+        let _ = acrylic.SetFallbackColor(Color {
+            A: 255,
+            R: 20,
+            G: 20,
+            B: 28,
+        });
+    } else {
+        let _ = acrylic.SetTintColor(Color {
+            A: 255,
+            R: 246,
+            G: 246,
+            B: 250,
+        });
+        let _ = acrylic.SetTintOpacity(0.55);
+        let _ = acrylic.SetLuminosityOpacity(0.82);
+        let _ = acrylic.SetFallbackColor(Color {
+            A: 255,
+            R: 243,
+            G: 243,
+            B: 246,
+        });
     }
 }
 
@@ -447,6 +542,7 @@ fn apply_dark_dwm_chrome(hwnd: HWND) {
 
 fn apply_dwm_mica_fallback(hwnd: HWND, style: MicaStyle) {
     let backdrop_type = match style {
+        MicaStyle::Acrylic => DWMSBT_TRANSIENTWINDOW,
         MicaStyle::Base => DWMSBT_MAINWINDOW,
         MicaStyle::BaseAlt => DWMSBT_TABBEDWINDOW,
     };
