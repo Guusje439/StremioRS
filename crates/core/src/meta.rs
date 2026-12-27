@@ -47,6 +47,10 @@ pub struct MetaDetail {
     #[serde(default)]
     pub genres: Vec<String>,
     #[serde(default)]
+    pub director: Vec<String>,
+    #[serde(default)]
+    pub cast: Vec<String>,
+    #[serde(default)]
     pub trailers: Vec<Trailer>,
     #[serde(default)]
     pub videos: Vec<Video>,
@@ -208,6 +212,29 @@ impl MetaDetail {
         episodes.sort_by_key(|video| video.episode.unwrap_or(i32::MAX));
         episodes
     }
+
+    pub fn find_video(&self, video_id: &str) -> Option<&Video> {
+        self.videos.iter().find(|video| video.id == video_id)
+    }
+
+    /// Returns the next episode following `current_video_id` in season/episode order,
+    /// rolling across regular seasons without jumping from regular seasons into Specials (0).
+    pub fn next_episode(&self, current_video_id: &str) -> Option<&Video> {
+        let current = self.find_video(current_video_id)?;
+        let current_season = current.season?;
+        let seasons = self.seasons();
+        let season_idx = seasons.iter().position(|&s| s == current_season)?;
+        let season_eps = self.episodes_for_season(current_season);
+        let ep_idx = season_eps.iter().position(|v| v.id == current_video_id)?;
+        if let Some(next) = season_eps.get(ep_idx + 1) {
+            return Some(*next);
+        }
+        let next_season = *seasons.get(season_idx + 1)?;
+        if current_season != 0 && next_season == 0 {
+            return None;
+        }
+        self.episodes_for_season(next_season).into_iter().next()
+    }
 }
 
 impl Stream {
@@ -325,6 +352,8 @@ mod tests {
             imdb_rating: None,
             runtime: None,
             genres: vec![],
+            director: vec![],
+            cast: vec![],
             trailers: vec![],
             videos: vec![
                 Video {
@@ -371,6 +400,16 @@ mod tests {
         assert_eq!(s1.len(), 2);
         assert_eq!(s1[0].id, "tt:1:1");
         assert_eq!(s1[1].id, "tt:1:2");
+        assert_eq!(meta.find_video("tt:1:2").and_then(|v| v.episode), Some(2));
+        assert_eq!(
+            meta.next_episode("tt:1:1").map(|v| v.id.as_str()),
+            Some("tt:1:2")
+        );
+        assert_eq!(
+            meta.next_episode("tt:1:2").map(|v| v.id.as_str()),
+            Some("tt:2:1")
+        );
+        assert_eq!(meta.next_episode("tt:2:1"), None);
     }
 
     #[test]

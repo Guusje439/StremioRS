@@ -420,6 +420,32 @@ impl MpvPlayer {
         }
     }
 
+    pub fn volume(&self) -> f64 {
+        (self.get_double("volume").unwrap_or(100.0) / 100.0).clamp(0.0, 1.0)
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.get_flag("pause").unwrap_or(false)
+    }
+
+    pub fn speed(&self) -> f64 {
+        self.get_double("speed").unwrap_or(1.0).clamp(0.25, 3.0)
+    }
+
+    pub fn set_speed(&self, speed: f64) {
+        let mut val: c_double = speed.clamp(0.25, 3.0);
+        if let Ok(key) = CString::new("speed") {
+            unsafe {
+                let _ = (self.api.set_property)(
+                    self.ctx,
+                    key.as_ptr(),
+                    MPV_FORMAT_DOUBLE,
+                    (&mut val as *mut c_double).cast::<c_void>(),
+                );
+            }
+        }
+    }
+
     pub fn toggle_mute(&mut self) -> bool {
         self.muted = !self.muted;
         self.set_flag("mute", self.muted);

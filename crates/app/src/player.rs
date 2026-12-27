@@ -255,6 +255,31 @@ pub fn set_volume(volume: f64) {
     });
 }
 
+pub fn volume() -> f64 {
+    NATIVE_PLAYER.with(|slot| slot.borrow().as_ref().map(|p| p.volume()).unwrap_or(1.0))
+}
+
+pub fn is_paused() -> bool {
+    NATIVE_PLAYER.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|p| p.is_paused())
+            .unwrap_or(false)
+    })
+}
+
+pub fn speed() -> f64 {
+    NATIVE_PLAYER.with(|slot| slot.borrow().as_ref().map(|p| p.speed()).unwrap_or(1.0))
+}
+
+pub fn set_speed(speed: f64) {
+    NATIVE_PLAYER.with(|slot| {
+        if let Some(player) = slot.borrow().as_ref() {
+            player.set_speed(speed);
+        }
+    });
+}
+
 /// Returns `(position_seconds, duration_seconds, is_playing)` for live player UI updates.
 pub fn playback_progress() -> Option<(f64, f64, bool)> {
     NATIVE_PLAYER.with(|slot| slot.borrow().as_ref().and_then(|p| p.playback_progress()))

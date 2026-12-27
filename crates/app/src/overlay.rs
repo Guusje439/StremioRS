@@ -15,7 +15,9 @@ use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
 use windows::core::{Interface, Result, PCWSTR};
-use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
 };
@@ -29,8 +31,9 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -213,15 +216,17 @@ impl Surface {
         let _ = DeleteDC(self.mem_dc);
     }
 
-    /// Copies the rendered WIC bitmap into the DIB and presents it. Position
-    /// and size are managed with SetWindowPos (parent-client coordinates for
-    /// child windows), so only the pixels are replaced here.
+    /// Copies the rendered WIC bitmap into the DIB and presents it.
     unsafe fn present(&self) {
-        let Ok(lock) = self
+        let lock = match self
             .bitmap
             .Lock(std::ptr::null(), WICBitmapLockRead.0 as u32)
-        else {
-            return;
+        {
+            Ok(l) => l,
+            Err(err) => {
+                log_overlay_error(&format!("WICBitmap::Lock failed: {err}"));
+                return;
+            }
         };
         let Ok(stride) = lock.GetStride() else {
             return;
@@ -233,6 +238,7 @@ impl Surface {
         }
         let bytes = (stride as usize) * (self.height as usize);
         std::ptr::copy_nonoverlapping(data, self.bits as *mut u8, bytes.min(size as usize));
+        drop(lock);
         let blend = BLENDFUNCTION {
             BlendOp: 0, // AC_SRC_OVER
             BlendFlags: 0,
@@ -240,17 +246,38 @@ impl Surface {
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
         let src = POINT { x: 0, y: 0 };
-        let _ = UpdateLayeredWindow(
+        let wnd_size = SIZE {
+            cx: self.width,
+            cy: self.height,
+        };
+        let ok = UpdateLayeredWindow(
             self.hwnd,
             HDC::default(),
             std::ptr::null(),
-            std::ptr::null(),
+            &wnd_size,
             self.mem_dc,
             &src,
             0,
             &blend,
             ULW_ALPHA,
         );
+        if !ok.as_bool() {
+            let err = windows::core::Error::from_win32();
+            log_overlay_error(&format!(
+                "UpdateLayeredWindow failed ({}x{}): {err}",
+                self.width, self.height
+            ));
+        }
+    }
+}
+
+fn log_overlay_error(msg: &str) {
+    tracing::warn!("overlay: {msg}");
+    if let Ok(dir) = std::env::var("LOCALAPPDATA") {
+        let path = std::path::Path::new(&dir)
+            .join("StremioRS")
+            .join("overlay-diagnostics.txt");
+        let _ = std::fs::write(&path, format!("{msg}\n"));
     }
 }
 
@@ -282,6 +309,7 @@ struct OverlayState {
     flash_pause_glyph: bool,
     flash_start: Option<Instant>,
     flash_timer: bool,
+    title: String,
     exit_handler: Option<fn()>,
 }
 
@@ -315,6 +343,7 @@ impl OverlayState {
             flash_pause_glyph: false,
             flash_start: None,
             flash_timer: false,
+            title: String::new(),
             exit_handler: None,
         }
     }
@@ -329,6 +358,7 @@ struct BarLayout {
     seek_hit: D2D_RECT_F,
     elapsed: D2D_RECT_F,
     duration: D2D_RECT_F,
+    title: D2D_RECT_F,
     buttons: [(Button, D2D_RECT_F); 5],
 }
 
@@ -372,11 +402,14 @@ fn bar_layout(w: f32, h: f32, s: f32) -> BarLayout {
     let fwd = rect(x0 + 2.0 * (btn + spacing), cy - btn / 2.0, btn, btn);
     let exit = rect(w - margin - btn, cy - btn / 2.0, btn, btn);
     let mute = rect(w - margin - 2.0 * btn - spacing, cy - btn / 2.0, btn, btn);
+    let title_w = (x0 - margin - 14.0 * s).max(0.0);
+    let title = rect(margin, cy - 16.0 * s, title_w, 32.0 * s);
     BarLayout {
         seek_track: track,
         seek_hit: hit,
         elapsed,
         duration,
+        title,
         buttons: [
             (Button::Back10, back),
             (Button::PlayPause, play),
@@ -449,15 +482,23 @@ unsafe fn draw_text(
     }
     let wide: Vec<u16> = text.encode_utf16().collect();
     let family_wide = wide_null(family);
+    // DirectWrite requires a non-null locale pointer; empty string selects the user default locale.
+    let locale_wide = wide_null("");
+    let weight = if family == TEXT_FONT && !center && !right_align && size >= 13.0 {
+        DWRITE_FONT_WEIGHT_SEMI_BOLD
+    } else {
+        DWRITE_FONT_WEIGHT_NORMAL
+    };
     let format: IDWriteTextFormat = factories.dwrite.CreateTextFormat(
         PCWSTR(family_wide.as_ptr()),
         None::<IDWriteFontCollection>,
-        DWRITE_FONT_WEIGHT_NORMAL,
+        weight,
         DWRITE_FONT_STYLE_NORMAL,
         DWRITE_FONT_STRETCH_NORMAL,
         size,
-        PCWSTR::default(),
+        PCWSTR(locale_wide.as_ptr()),
     )?;
+    let _ = format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     if center {
         format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
     } else if right_align {
@@ -490,7 +531,23 @@ unsafe fn draw_bar(
 
     rt.BeginDraw();
     rt.Clear(&color(0.0, 0.0, 0.0, 0.0));
+    let draw_result = draw_bar_contents(st, w, h, s, &layout, rt, factories, alpha);
+    let end_result = rt.EndDraw(std::ptr::null_mut(), std::ptr::null_mut());
+    draw_result?;
+    end_result
+}
 
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_bar_contents(
+    st: &OverlayState,
+    w: f32,
+    h: f32,
+    s: f32,
+    layout: &BarLayout,
+    rt: &ID2D1RenderTarget,
+    factories: &Factories,
+    alpha: f32,
+) -> Result<()> {
     // Sleek floating Windows 11 frosted glass capsule with subtle 1px border.
     let corner_r = 16.0 * s;
     let glass = D2D1_ROUNDED_RECT {
@@ -603,6 +660,22 @@ unsafe fn draw_bar(
         true,
     )?;
 
+    // Left-aligned media title (truncated cleanly to stay clear of center controls).
+    if !st.title.is_empty() && layout.title.right - layout.title.left > 48.0 * s {
+        let label = truncate_title(&st.title, 34);
+        draw_text(
+            factories,
+            rt,
+            &label,
+            layout.title,
+            13.5 * s,
+            TEXT_FONT,
+            color(1.0, 1.0, 1.0, 0.92 * alpha),
+            false,
+            false,
+        )?;
+    }
+
     // Transport buttons with hover/pressed discs.
     for (button, brect) in &layout.buttons {
         let hovered = st.hover == Some(*button);
@@ -641,8 +714,17 @@ unsafe fn draw_bar(
         )?;
     }
 
-    let _ = rt.EndDraw(std::ptr::null_mut(), std::ptr::null_mut());
     Ok(())
+}
+
+fn truncate_title(title: &str, max_chars: usize) -> String {
+    let mut chars = title.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
 }
 
 unsafe fn draw_flash(
@@ -658,37 +740,40 @@ unsafe fn draw_flash(
 
     rt.BeginDraw();
     rt.Clear(&color(0.0, 0.0, 0.0, 0.0));
-    let disc = solid(rt, &color(0.0, 0.0, 0.0, 0.42 * alpha))?.cast::<ID2D1Brush>()?;
-    let r = 62.0 * s;
-    rt.FillEllipse(
-        &D2D1_ELLIPSE {
-            point: D2D_POINT_2F {
-                x: w / 2.0,
-                y: h / 2.0,
+    let draw_result = (|| -> Result<()> {
+        let disc = solid(rt, &color(0.0, 0.0, 0.0, 0.42 * alpha))?.cast::<ID2D1Brush>()?;
+        let r = 62.0 * s;
+        rt.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F {
+                    x: w / 2.0,
+                    y: h / 2.0,
+                },
+                radiusX: r,
+                radiusY: r,
             },
-            radiusX: r,
-            radiusY: r,
-        },
-        &disc,
-    );
-    let glyph = if st.flash_pause_glyph {
-        '\u{E769}'
-    } else {
-        '\u{E768}'
-    };
-    draw_text(
-        factories,
-        rt,
-        &glyph.to_string(),
-        rect(0.0, 0.0, w, h),
-        54.0 * s,
-        GLYPH_FONT,
-        color(1.0, 1.0, 1.0, 0.96 * alpha),
-        true,
-        false,
-    )?;
-    let _ = rt.EndDraw(std::ptr::null_mut(), std::ptr::null_mut());
-    Ok(())
+            &disc,
+        );
+        let glyph = if st.flash_pause_glyph {
+            '\u{E769}'
+        } else {
+            '\u{E768}'
+        };
+        draw_text(
+            factories,
+            rt,
+            &glyph.to_string(),
+            rect(0.0, 0.0, w, h),
+            54.0 * s,
+            GLYPH_FONT,
+            color(1.0, 1.0, 1.0, 0.96 * alpha),
+            true,
+            false,
+        )
+    })();
+    let end_result = rt.EndDraw(std::ptr::null_mut(), std::ptr::null_mut());
+    draw_result?;
+    end_result
 }
 
 fn present_bar(st: &OverlayState) {
@@ -699,8 +784,9 @@ fn present_bar(st: &OverlayState) {
         return;
     }
     unsafe {
-        if draw_bar(st, surface, factories, st.bar_alpha).is_ok() {
-            surface.present();
+        match draw_bar(st, surface, factories, st.bar_alpha) {
+            Ok(()) => surface.present(),
+            Err(err) => log_overlay_error(&format!("draw_bar failed: {err}")),
         }
     }
 }
@@ -713,8 +799,9 @@ fn present_flash(st: &OverlayState, alpha: f32) {
         return;
     }
     unsafe {
-        if draw_flash(st, surface, factories, alpha).is_ok() {
-            surface.present();
+        match draw_flash(st, surface, factories, alpha) {
+            Ok(()) => surface.present(),
+            Err(err) => log_overlay_error(&format!("draw_flash failed: {err}")),
         }
     }
 }
@@ -817,6 +904,20 @@ unsafe fn create_layered_popup(hinstance: HINSTANCE, class: &str, owner: HWND) -
 /// Registers the exit-fullscreen callback invoked by the overlay bar button.
 pub fn set_exit_fullscreen_handler(handler: fn()) {
     STATE.with(|s| s.borrow_mut().exit_handler = Some(handler));
+}
+
+/// Sets the title displayed on the left side of the floating fullscreen control capsule.
+pub fn set_title(title: &str) {
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if st.title == title {
+            return;
+        }
+        st.title = title.to_string();
+        if st.initialized && (st.bar_target_visible || st.bar_alpha > 0.003) {
+            present_bar(&st);
+        }
+    });
 }
 
 /// Creates the overlay windows and rendering surfaces on first use.

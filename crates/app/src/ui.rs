@@ -1,6 +1,6 @@
 use crate::mica::{
-    configure_app_window, current_window_size, exit_fullscreen_if_active, open_uri,
-    toggle_fullscreen, window_hwnd, BackdropController, MicaStyle,
+    apply_titlebar_colors, configure_app_window, current_window_size, exit_fullscreen_if_active,
+    open_uri, toggle_fullscreen, window_hwnd, BackdropController, MicaStyle,
 };
 use crate::overlay;
 use crate::player;
@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::time::Instant;
 use stremio_core_rs::addon::AddonResource;
 use stremio_core_rs::{
-    AppAction, AppState, AppStore, CatalogItem, LibraryItem, MetaDetail, Stream, Subtitle,
-    ThemePreference, View,
+    format_date_short, AppAction, AppState, AppStore, CatalogItem, LibraryItem, MetaDetail, Stream,
+    Subtitle, ThemePreference, View,
 };
 use windows::core::{implement, IInspectable, Interface, Result, HSTRING};
 use windows::Foundation::TypedEventHandler;
@@ -151,6 +151,8 @@ struct UiHandles {
     codec_warning_btn: mxc::Button,
     store: Arc<AppStore>,
     last_rendered_rev: u64,
+    was_search_view: bool,
+    was_in_player: bool,
 }
 
 struct PlayerUiHandles {
@@ -324,6 +326,8 @@ impl IApplicationOverrides_Impl for App {
             codec_warning_btn,
             store: Arc::clone(&self.store),
             last_rendered_rev: 0,
+            was_search_view: false,
+            was_in_player: false,
         };
         wire_search(&handles)?;
         UI.with(|ui| *ui.borrow_mut() = Some(handles));
@@ -997,7 +1001,9 @@ fn render_state(state: AppState) -> Result<()> {
             ThemePreference::Dark => false,
         };
         let theme_rev = crate::theme::rev();
-        if theme_rev != handles.last_theme_rev || want_light != crate::theme::is_light() {
+        let theme_changed =
+            theme_rev != handles.last_theme_rev || want_light != crate::theme::is_light();
+        if theme_changed {
             crate::theme::set_effective_light(want_light);
             handles.last_theme_rev = crate::theme::rev();
             let req = requested_theme(pref);
@@ -1025,9 +1031,22 @@ fn render_state(state: AppState) -> Result<()> {
             handles.last_rendered_rev = state.content_rev.wrapping_sub(1);
         }
 
+        // Clear stale search text automatically when navigating away from Search.
+        let in_search = state.active_view == View::Search;
+        if handles.was_search_view && !in_search {
+            let _ = handles.search_box.SetText(&h(""));
+        }
+        handles.was_search_view = in_search;
+
         // Lightweight chrome updates (no page tree rebuild).
         let is_fs = IS_FULLSCREEN.load(Ordering::SeqCst);
         let in_player = state.active_view == View::Player;
+        if theme_changed || in_player != handles.was_in_player {
+            if let Some(app_win) = handles.app_window.as_ref() {
+                apply_titlebar_colors(app_win, in_player || !want_light);
+            }
+            handles.was_in_player = in_player;
+        }
         let clean_status = single_line(&state.status);
         handles.status_text.SetText(&h(&clean_status))?;
         let _ = handles
@@ -1052,16 +1071,16 @@ fn render_state(state: AppState) -> Result<()> {
         } else {
             mux::Visibility::Visible
         });
+        let media_title = player_media_title(&state);
         let title_label = if in_player {
-            state
-                .selected_meta
-                .as_ref()
-                .map(|m| m.name.as_str())
-                .unwrap_or("Now Playing")
+            media_title.as_str()
         } else {
             "StremioRS"
         };
         let _ = handles.brand_title.SetText(&h(title_label));
+        if in_player {
+            overlay::set_title(&media_title);
+        }
         let browse_vis = if in_player {
             mux::Visibility::Collapsed
         } else {
@@ -1217,12 +1236,13 @@ fn build_board_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIEl
             .Append(&build_board_codec_warning_banner(&codecs, store)?)?;
     }
 
-    // Top Continue Watching landscape row (signature default Stremio Board section)
-    let active_library = state.active_library_items();
-    if !active_library.is_empty() {
+    // Top Continue Watching landscape row (signature default Stremio Board section):
+    // only show in-progress, unwatched items.
+    let continue_items = state.continue_watching_items();
+    if !continue_items.is_empty() {
         stack
             .Children()?
-            .Append(&build_continue_watching_row(&active_library, store)?)?;
+            .Append(&build_continue_watching_row(&continue_items, store)?)?;
     }
 
     if state.loading && state.catalogs.is_empty() {
@@ -1234,7 +1254,7 @@ fn build_board_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIEl
     }
 
     for catalog in &state.catalogs {
-        let section = build_board_catalog_row(catalog, store)?;
+        let section = build_board_catalog_row(catalog, store, true)?;
         stack.Children()?.Append(&section)?;
     }
 
@@ -1380,16 +1400,24 @@ fn build_continue_card(item: &LibraryItem, store: &Arc<AppStore>) -> Result<mux:
     name.SetMaxLines(1)?;
     footer.Children()?.Append(&name)?;
 
-    let sub = if item.is_watched() {
-        format!("{}  •  Watched", item.r#type)
-    } else if pct > 0.0 {
-        format!(
+    let ep_badge = item
+        .state
+        .video_id
+        .as_deref()
+        .and_then(parse_season_episode_badge);
+    let sub = match (ep_badge, item.is_watched(), pct > 0.0) {
+        (Some(badge), true, _) => format!("{badge}  •  Watched"),
+        (Some(badge), false, true) => {
+            format!("{badge}  •  {}% watched", (pct * 100.0).round() as u32)
+        }
+        (Some(badge), false, false) => format!("{badge}  •  {}", item.r#type),
+        (None, true, _) => format!("{}  •  Watched", item.r#type),
+        (None, false, true) => format!(
             "{}  •  {}% watched",
             item.r#type,
             (pct * 100.0).round() as u32
-        )
-    } else {
-        format!("In Library  •  {}", item.r#type)
+        ),
+        (None, false, false) => format!("In Library  •  {}", item.r#type),
     };
     footer
         .Children()?
@@ -1414,23 +1442,28 @@ fn build_continue_card(item: &LibraryItem, store: &Arc<AppStore>) -> Result<mux:
 fn build_board_catalog_row(
     catalog: &stremio_core_rs::Catalog,
     store: &Arc<AppStore>,
+    show_see_all: bool,
 ) -> Result<mux::UIElement> {
     let panel = mxc::StackPanel::new()?;
     panel.SetSpacing(12.0)?;
 
     let display_type = capitalize(&catalog.r#type);
     let row_title = format!("{} - {}", catalog.catalog_name, display_type);
-    let store_more = Arc::clone(store);
-    let cat_type = catalog.r#type.clone();
-    let cat_id = catalog.catalog_id.clone();
-    let header = row_header(&row_title, "See All >", move || {
-        store_more.dispatch(AppAction::LoadDiscover {
-            media_type: cat_type.clone(),
-            catalog_id: Some(cat_id.clone()),
-            genre: None,
-        });
-    })?;
-    panel.Children()?.Append(&header)?;
+    if show_see_all {
+        let store_more = Arc::clone(store);
+        let cat_type = catalog.r#type.clone();
+        let cat_id = catalog.catalog_id.clone();
+        let header = row_header(&row_title, "See All >", move || {
+            store_more.dispatch(AppAction::LoadDiscover {
+                media_type: cat_type.clone(),
+                catalog_id: Some(cat_id.clone()),
+                genre: None,
+            });
+        })?;
+        panel.Children()?.Append(&header)?;
+    } else {
+        panel.Children()?.Append(&section_title(&row_title)?)?;
+    }
 
     let scroll = mxc::ScrollViewer::new()?;
     scroll.SetHorizontalScrollBarVisibility(mxc::ScrollBarVisibility::Auto)?;
@@ -1956,6 +1989,11 @@ fn build_calendar_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::U
             let card = surface_card()?;
             let row = mxc::Grid::new()?;
             let cols = row.ColumnDefinitions()?;
+            let c_thumb = mxc::ColumnDefinition::new()?;
+            c_thumb.SetWidth(mux::GridLength {
+                Value: 56.0,
+                GridUnitType: mux::GridUnitType::Pixel,
+            })?;
             let c0 = mxc::ColumnDefinition::new()?;
             c0.SetWidth(mux::GridLength {
                 Value: 1.0,
@@ -1966,11 +2004,31 @@ fn build_calendar_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::U
                 Value: 1.0,
                 GridUnitType: mux::GridUnitType::Auto,
             })?;
+            cols.Append(&c_thumb)?;
             cols.Append(&c0)?;
             cols.Append(&c1)?;
 
+            let poster_box = mxc::Border::new()?;
+            poster_box.SetWidth(44.0)?;
+            poster_box.SetHeight(66.0)?;
+            poster_box.SetCornerRadius(corner_radius(6.0))?;
+            poster_box.SetBackground(&solid_brush(SURFACE_POSTER_FALLBACK)?)?;
+            poster_box.SetHorizontalAlignment(mux::HorizontalAlignment::Left)?;
+            poster_box.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+            if let Some(poster) = &item.poster {
+                if let Some(bitmap) = cached_bitmap(poster, 96) {
+                    let img = mxc::Image::new()?;
+                    img.SetStretch(mxm::Stretch::UniformToFill)?;
+                    img.SetSource(&bitmap)?;
+                    poster_box.SetChild(&img)?;
+                }
+            }
+            mxc::Grid::SetColumn(&poster_box, 0)?;
+            row.Children()?.Append(&poster_box)?;
+
             let info = mxc::StackPanel::new()?;
             info.SetSpacing(3.0)?;
+            info.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
             info.Children()?.Append(&styled_text(
                 &item.name,
                 16.0,
@@ -1981,14 +2039,15 @@ fn build_calendar_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::U
                 .state
                 .last_watched
                 .as_deref()
-                .map(|d| format!("Last watched: {d}"))
+                .map(|d| format!("Last watched: {}", format_date_short(d)))
                 .unwrap_or_else(|| "Open to browse seasons and episode air dates".to_string());
             info.Children()?
                 .Append(&styled_text(&status, 12.0, TEXT_MUTED, None)?)?;
-            mxc::Grid::SetColumn(&info, 0)?;
+            mxc::Grid::SetColumn(&info, 1)?;
             row.Children()?.Append(&info)?;
 
             let open_btn = accent_button("Open Episodes")?;
+            open_btn.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
             let store_open = Arc::clone(store);
             let id = item.id.clone();
             let handler = mux::RoutedEventHandler::new(move |_s, _a| {
@@ -1999,7 +2058,7 @@ fn build_calendar_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::U
                 Ok(())
             });
             open_btn.Click(&handler)?;
-            mxc::Grid::SetColumn(&open_btn, 1)?;
+            mxc::Grid::SetColumn(&open_btn, 2)?;
             row.Children()?.Append(&open_btn)?;
 
             card.SetChild(&row)?;
@@ -2085,6 +2144,44 @@ fn build_addons_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
     input_row.Children()?.Append(&add_btn)?;
 
     install_stack.Children()?.Append(&input_row)?;
+    let has_opensubtitles = state.addons.iter().any(|a| {
+        a.manifest.id.to_ascii_lowercase().contains("opensubtitles")
+            || a.manifest
+                .name
+                .to_ascii_lowercase()
+                .contains("opensubtitles")
+    });
+    if !has_opensubtitles {
+        let quick_row = mxc::StackPanel::new()?;
+        quick_row.SetOrientation(mxc::Orientation::Horizontal)?;
+        quick_row.SetSpacing(8.0)?;
+        let sub_addon_btn = mxc::Button::new()?;
+        sub_addon_btn.SetContent(&text_content("+ Install OpenSubtitles v3")?)?;
+        sub_addon_btn.SetCornerRadius(corner_radius(6.0))?;
+        sub_addon_btn.SetPadding(mux::Thickness {
+            Left: 14.0,
+            Top: 7.0,
+            Right: 14.0,
+            Bottom: 7.0,
+        })?;
+        sub_addon_btn.SetBackground(&solid_brush(SURFACE_CARD_ELEVATED)?)?;
+        sub_addon_btn.SetBorderThickness(mux::Thickness {
+            Left: 0.0,
+            Top: 0.0,
+            Right: 0.0,
+            Bottom: 0.0,
+        })?;
+        let store_os = Arc::clone(store);
+        let os_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+            store_os.dispatch(AppAction::AddAddon {
+                manifest_url: "https://opensubtitles-v3.strem.io/manifest.json".to_string(),
+            });
+            Ok(())
+        });
+        sub_addon_btn.Click(&os_handler)?;
+        quick_row.Children()?.Append(&sub_addon_btn)?;
+        install_stack.Children()?.Append(&quick_row)?;
+    }
     install_card.SetChild(&install_stack)?;
     stack.Children()?.Append(&install_card)?;
 
@@ -2099,6 +2196,11 @@ fn build_addons_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
         let card = surface_card()?;
         let row = mxc::Grid::new()?;
         let cols = row.ColumnDefinitions()?;
+        let c_logo = mxc::ColumnDefinition::new()?;
+        c_logo.SetWidth(mux::GridLength {
+            Value: 54.0,
+            GridUnitType: mux::GridUnitType::Pixel,
+        })?;
         let c0 = mxc::ColumnDefinition::new()?;
         c0.SetWidth(mux::GridLength {
             Value: 1.0,
@@ -2109,8 +2211,32 @@ fn build_addons_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
             Value: 1.0,
             GridUnitType: mux::GridUnitType::Auto,
         })?;
+        cols.Append(&c_logo)?;
         cols.Append(&c0)?;
         cols.Append(&c1)?;
+
+        let logo_box = mxc::Border::new()?;
+        logo_box.SetWidth(40.0)?;
+        logo_box.SetHeight(40.0)?;
+        logo_box.SetCornerRadius(corner_radius(8.0))?;
+        logo_box.SetBackground(&solid_brush(SURFACE_POSTER_FALLBACK)?)?;
+        logo_box.SetHorizontalAlignment(mux::HorizontalAlignment::Left)?;
+        logo_box.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+        if let Some(logo_url) = addon
+            .manifest
+            .logo
+            .as_deref()
+            .filter(|u| !u.trim().is_empty())
+        {
+            if let Some(bitmap) = cached_bitmap(logo_url, 80) {
+                let img = mxc::Image::new()?;
+                img.SetStretch(mxm::Stretch::UniformToFill)?;
+                img.SetSource(&bitmap)?;
+                logo_box.SetChild(&img)?;
+            }
+        }
+        mxc::Grid::SetColumn(&logo_box, 0)?;
+        row.Children()?.Append(&logo_box)?;
 
         let info = mxc::StackPanel::new()?;
         info.SetSpacing(4.0)?;
@@ -2146,12 +2272,25 @@ fn build_addons_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
         let url_tb = styled_text(&meta_line, 11.0, TEXT_MUTED, None)?;
         url_tb.SetTextWrapping(mux::TextWrapping::WrapWholeWords)?;
         info.Children()?.Append(&url_tb)?;
-        mxc::Grid::SetColumn(&info, 0)?;
+        mxc::Grid::SetColumn(&info, 1)?;
         row.Children()?.Append(&info)?;
 
         if can_remove {
             let rm_btn = mxc::Button::new()?;
             rm_btn.SetContent(&text_content("Uninstall")?)?;
+            rm_btn.SetCornerRadius(corner_radius(6.0))?;
+            rm_btn.SetPadding(mux::Thickness {
+                Left: 14.0,
+                Top: 7.0,
+                Right: 14.0,
+                Bottom: 7.0,
+            })?;
+            rm_btn.SetMargin(mux::Thickness {
+                Left: 16.0,
+                Top: 0.0,
+                Right: 0.0,
+                Bottom: 0.0,
+            })?;
             rm_btn.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
             let store_rm = Arc::clone(store);
             let addon_id = addon.manifest.id.clone();
@@ -2162,7 +2301,7 @@ fn build_addons_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
                 Ok(())
             });
             rm_btn.Click(&rm_handler)?;
-            mxc::Grid::SetColumn(&rm_btn, 1)?;
+            mxc::Grid::SetColumn(&rm_btn, 2)?;
             row.Children()?.Append(&rm_btn)?;
         }
 
@@ -2204,7 +2343,7 @@ fn build_search_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
     }
 
     for catalog in &state.search_catalogs {
-        let section = build_board_catalog_row(catalog, store)?;
+        let section = build_board_catalog_row(catalog, store, false)?;
         stack.Children()?.Append(&section)?;
     }
 
@@ -2389,6 +2528,12 @@ fn build_detail_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
             None => "▶  Watch Now".to_string(),
         };
         let play_btn = accent_button(&play_label)?;
+        play_btn.SetPadding(mux::Thickness {
+            Left: 14.0,
+            Top: 8.0,
+            Right: 14.0,
+            Bottom: 8.0,
+        })?;
         let store_play = Arc::clone(store);
         let first_clone = first_stream.clone();
         let server_url = state.preferences.streaming_server_url.clone();
@@ -2409,9 +2554,9 @@ fn build_detail_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
     })?)?;
     lib_btn.SetCornerRadius(corner_radius(6.0))?;
     lib_btn.SetPadding(mux::Thickness {
-        Left: 16.0,
+        Left: 14.0,
         Top: 8.0,
-        Right: 16.0,
+        Right: 14.0,
         Bottom: 8.0,
     })?;
     lib_btn.SetBackground(&solid_brush(if in_library {
@@ -2477,9 +2622,9 @@ fn build_detail_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
         reset_btn.SetContent(&text_content("Reset Progress")?)?;
         reset_btn.SetCornerRadius(corner_radius(6.0))?;
         reset_btn.SetPadding(mux::Thickness {
-            Left: 12.0,
+            Left: 14.0,
             Top: 8.0,
-            Right: 12.0,
+            Right: 14.0,
             Bottom: 8.0,
         })?;
         reset_btn.SetBackground(&solid_brush(SURFACE_CARD)?)?;
@@ -2509,7 +2654,7 @@ fn build_detail_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
     {
         let tr_btn = mxc::Button::new()?;
         tr_btn.SetContent(&text_content("Trailer")?)?;
-        tr_btn.SetCornerRadius(corner_radius(18.0))?;
+        tr_btn.SetCornerRadius(corner_radius(6.0))?;
         tr_btn.SetPadding(mux::Thickness {
             Left: 14.0,
             Top: 8.0,
@@ -2517,6 +2662,12 @@ fn build_detail_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
             Bottom: 8.0,
         })?;
         tr_btn.SetBackground(&solid_brush(SURFACE_CARD_ELEVATED)?)?;
+        tr_btn.SetBorderThickness(mux::Thickness {
+            Left: 0.0,
+            Top: 0.0,
+            Right: 0.0,
+            Bottom: 0.0,
+        })?;
         let url = format!("https://www.youtube.com/watch?v={trailer_id}");
         let tr_handler = mux::RoutedEventHandler::new(move |_s, _a| {
             let _ = open_uri(&url);
@@ -2534,6 +2685,25 @@ fn build_detail_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
         let desc_tb = styled_text(desc, 14.0, TEXT_SECONDARY, None)?;
         desc_tb.SetTextWrapping(mux::TextWrapping::WrapWholeWords)?;
         left_stack.Children()?.Append(&desc_tb)?;
+    }
+
+    if !meta.director.is_empty() || !meta.cast.is_empty() {
+        let credits = mxc::StackPanel::new()?;
+        credits.SetSpacing(4.0)?;
+        if !meta.director.is_empty() {
+            let line = format!("Director: {}", meta.director.join(", "));
+            let tb = styled_text(&line, 12.5, TEXT_MUTED, None)?;
+            tb.SetTextWrapping(mux::TextWrapping::WrapWholeWords)?;
+            credits.Children()?.Append(&tb)?;
+        }
+        if !meta.cast.is_empty() {
+            let top_cast: Vec<&str> = meta.cast.iter().take(5).map(String::as_str).collect();
+            let line = format!("Cast: {}", top_cast.join(", "));
+            let tb = styled_text(&line, 12.5, TEXT_MUTED, None)?;
+            tb.SetTextWrapping(mux::TextWrapping::WrapWholeWords)?;
+            credits.Children()?.Append(&tb)?;
+        }
+        left_stack.Children()?.Append(&credits)?;
     }
 
     // Series Seasons & Episodes (in left column, matching default Stremio!)
@@ -2601,8 +2771,42 @@ fn build_detail_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
             })?)?;
             ep_btn.SetCornerRadius(corner_radius(8.0))?;
 
+            let ep_row = mxc::Grid::new()?;
+            let ecols = ep_row.ColumnDefinitions()?;
+            let ec0 = mxc::ColumnDefinition::new()?;
+            ec0.SetWidth(mux::GridLength {
+                Value: 136.0,
+                GridUnitType: mux::GridUnitType::Pixel,
+            })?;
+            let ec1 = mxc::ColumnDefinition::new()?;
+            ec1.SetWidth(mux::GridLength {
+                Value: 1.0,
+                GridUnitType: mux::GridUnitType::Star,
+            })?;
+            ecols.Append(&ec0)?;
+            ecols.Append(&ec1)?;
+
+            let ep_thumb = mxc::Border::new()?;
+            ep_thumb.SetWidth(124.0)?;
+            ep_thumb.SetHeight(70.0)?;
+            ep_thumb.SetCornerRadius(corner_radius(6.0))?;
+            ep_thumb.SetBackground(&solid_brush(SURFACE_POSTER_FALLBACK)?)?;
+            ep_thumb.SetHorizontalAlignment(mux::HorizontalAlignment::Left)?;
+            ep_thumb.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
+            if let Some(thumb_url) = ep.thumbnail.as_deref().filter(|u| !u.trim().is_empty()) {
+                if let Some(bitmap) = cached_bitmap(thumb_url, 180) {
+                    let img = mxc::Image::new()?;
+                    img.SetStretch(mxm::Stretch::UniformToFill)?;
+                    img.SetSource(&bitmap)?;
+                    ep_thumb.SetChild(&img)?;
+                }
+            }
+            mxc::Grid::SetColumn(&ep_thumb, 0)?;
+            ep_row.Children()?.Append(&ep_thumb)?;
+
             let ep_stack = mxc::StackPanel::new()?;
             ep_stack.SetSpacing(3.0)?;
+            ep_stack.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
             let heading = match (ep.episode, ep.title.as_deref()) {
                 (Some(num), Some(t)) => format!("E{num}  •  {t}"),
                 (Some(num), None) => format!("Episode {num}"),
@@ -2615,13 +2819,23 @@ fn build_detail_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
                 TEXT_PRIMARY,
                 Some(FONT_SEMIBOLD),
             )?)?;
+            if let Some(rel) = ep.released.as_deref().filter(|s| !s.trim().is_empty()) {
+                ep_stack.Children()?.Append(&styled_text(
+                    format_date_short(rel),
+                    11.5,
+                    TEXT_SECONDARY,
+                    None,
+                )?)?;
+            }
             if let Some(ov) = &ep.overview {
                 let ov_tb = styled_text(ov, 12.0, TEXT_MUTED, None)?;
                 ov_tb.SetTextWrapping(mux::TextWrapping::WrapWholeWords)?;
                 ov_tb.SetMaxLines(2)?;
                 ep_stack.Children()?.Append(&ov_tb)?;
             }
-            ep_btn.SetContent(&ep_stack)?;
+            mxc::Grid::SetColumn(&ep_stack, 1)?;
+            ep_row.Children()?.Append(&ep_stack)?;
+            ep_btn.SetContent(&ep_row)?;
 
             let store_ep = Arc::clone(store);
             let target_type = media_type.clone();
@@ -2666,8 +2880,21 @@ fn build_detail_page(state: &AppState, store: &Arc<AppStore>) -> Result<mux::UIE
         Bottom: 24.0,
     })?;
 
-    let stream_header_text = match (&state.selected_season, &state.selected_video_id) {
-        (Some(s), Some(vid)) => format!("Streams  •  S{s} ({vid})"),
+    let stream_header_text = match (
+        &state.selected_season,
+        state
+            .selected_video_id
+            .as_deref()
+            .and_then(|vid| meta.find_video(vid)),
+    ) {
+        (Some(s), Some(ep)) => {
+            let ep_num = ep.episode.map(|e| format!(" E{e}")).unwrap_or_default();
+            match non_empty(ep.title.as_deref()) {
+                Some(t) => format!("Streams  •  S{s}{ep_num} — {t}"),
+                None => format!("Streams  •  S{s}{ep_num}"),
+            }
+        }
+        (Some(s), None) => format!("Streams  •  S{s}"),
         _ => format!("Streams ({})", state.selected_streams.len()),
     };
     let reload_store = Arc::clone(store);
@@ -2733,11 +2960,8 @@ fn build_player_page(
         prows.Append(&rd)?;
     }
 
-    let title_str = state
-        .selected_meta
-        .as_ref()
-        .map(|m| m.name.as_str())
-        .unwrap_or("StremioRS");
+    let media_title = player_media_title(state);
+    let title_str = media_title.as_str();
     let stream_label = state
         .active_stream
         .as_ref()
@@ -2817,6 +3041,25 @@ fn build_player_page(
         err_tb.SetMaxWidth(560.0)?;
         video_stage.Children()?.Append(&err_tb)?;
     }
+
+    // Transparent 1x1 focus anchor so Space/Left/Right/M/F/Esc accelerators stay
+    // active in both windowed and fullscreen modes even when the deck collapses.
+    let focus_anchor = mxc::Button::new()?;
+    focus_anchor.SetWidth(1.0)?;
+    focus_anchor.SetHeight(1.0)?;
+    focus_anchor.SetOpacity(0.0)?;
+    let _ = focus_anchor.SetIsTabStop(true);
+    focus_anchor.SetHorizontalAlignment(mux::HorizontalAlignment::Left)?;
+    focus_anchor.SetVerticalAlignment(mux::VerticalAlignment::Top)?;
+    let _ =
+        focus_anchor.SetKeyboardAcceleratorPlacementMode(KeyboardAcceleratorPlacementMode::Hidden);
+    let focus_loaded_ref = focus_anchor.clone();
+    let focus_loaded_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+        let _ = focus_loaded_ref.Focus(mux::FocusState::Programmatic);
+        Ok(())
+    });
+    let _ = focus_anchor.Loaded(&focus_loaded_handler);
+    video_stage.Children()?.Append(&focus_anchor)?;
 
     // Sync the libmpv host HWND to the stage's absolute position within the window.
     let stage_for_loaded = video_stage.clone();
@@ -3035,8 +3278,13 @@ fn build_player_page(
         VirtualKeyModifiers::None,
         Some(&root),
     );
+    let initial_paused = player::is_paused();
     play_pause_btn.SetContent(&mxc::SymbolIcon::CreateInstanceWithSymbol(
-        mxc::Symbol::Pause,
+        if initial_paused {
+            mxc::Symbol::Play
+        } else {
+            mxc::Symbol::Pause
+        },
     )?)?;
     let play_handler = mux::RoutedEventHandler::new(move |sender, _a| {
         let now_playing = player::toggle_play_pause();
@@ -3073,6 +3321,30 @@ fn build_player_page(
     });
     fwd30.Click(&fwd30_handler)?;
     center_row.Children()?.Append(&fwd30)?;
+
+    if let (Some(meta), Some(vid)) = (&state.selected_meta, &state.selected_video_id) {
+        if let Some(next_ep) = meta.next_episode(vid) {
+            let next_btn =
+                fluent_icon_button(mxc::Symbol::Next, 40.0, "Next Episode", "Play Next Episode")?;
+            let store_next = Arc::clone(store);
+            let next_type = meta.r#type.clone().unwrap_or_else(|| "series".to_string());
+            let next_vid = next_ep.id.clone();
+            let next_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+                flush_playback_progress();
+                PLAYER_UI.with(|slot| *slot.borrow_mut() = None);
+                player::shutdown();
+                overlay::hide_all();
+                store_next.dispatch(AppAction::ClosePlayer);
+                store_next.dispatch(AppAction::SelectEpisode {
+                    r#type: next_type.clone(),
+                    video_id: next_vid.clone(),
+                });
+                Ok(())
+            });
+            next_btn.Click(&next_handler)?;
+            center_row.Children()?.Append(&next_btn)?;
+        }
+    }
     controls_grid.Children()?.Append(&center_row)?;
 
     // Right Zone: Borderless Mute + Volume Slider + External + Fullscreen
@@ -3083,8 +3355,13 @@ fn build_player_page(
     right_row.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
     mxc::Grid::SetColumn(&right_row, 2)?;
 
+    let initial_muted = player::is_muted();
     let mute_btn = fluent_icon_button(
-        mxc::Symbol::Volume,
+        if initial_muted {
+            mxc::Symbol::Mute
+        } else {
+            mxc::Symbol::Volume
+        },
         36.0,
         "Mute or Unmute",
         "Mute / Unmute (M)",
@@ -3112,10 +3389,11 @@ fn build_player_page(
     mute_btn.Click(&mute_handler)?;
     right_row.Children()?.Append(&mute_btn)?;
 
+    let initial_vol = (player::volume() * 100.0).round().clamp(0.0, 100.0);
     let vol_slider = mxc::Slider::new()?;
     vol_slider.SetMinimum(0.0)?;
     vol_slider.SetMaximum(100.0)?;
-    set_slider_value(&vol_slider, 100.0)?;
+    set_slider_value(&vol_slider, initial_vol)?;
     set_accessibility(&vol_slider, "Volume", "Volume");
     vol_slider.SetWidth(104.0)?;
     vol_slider.SetVerticalAlignment(mux::VerticalAlignment::Center)?;
@@ -3135,6 +3413,40 @@ fn build_player_page(
     });
     let _ = vol_slider.ValueChanged(&vol_handler);
     right_row.Children()?.Append(&vol_slider)?;
+
+    // Native Windows 11 WinUI 3 Playback Speed MenuFlyout picker
+    let speed_btn = mxc::Button::new()?;
+    speed_btn.SetWidth(42.0)?;
+    speed_btn.SetHeight(36.0)?;
+    speed_btn.SetPadding(mux::Thickness {
+        Left: 0.0,
+        Top: 0.0,
+        Right: 0.0,
+        Bottom: 0.0,
+    })?;
+    speed_btn.SetCornerRadius(corner_radius(6.0))?;
+    speed_btn.SetBackground(&solid_brush(SURFACE_TRANSPARENT)?)?;
+    speed_btn.SetBorderThickness(mux::Thickness {
+        Left: 0.0,
+        Top: 0.0,
+        Right: 0.0,
+        Bottom: 0.0,
+    })?;
+    speed_btn.SetContent(&styled_text(
+        &format_speed(player::speed()),
+        12.0,
+        TEXT_PRIMARY,
+        Some(FONT_SEMIBOLD),
+    )?)?;
+    set_accessibility(&speed_btn, "Playback speed", "Playback speed");
+    let speed_handler = mux::RoutedEventHandler::new(move |sender, _a| {
+        if let Some(btn) = sender.as_ref().and_then(|s| s.cast::<mxc::Button>().ok()) {
+            let _ = show_speed_flyout(&btn);
+        }
+        Ok(())
+    });
+    speed_btn.Click(&speed_handler)?;
+    right_row.Children()?.Append(&speed_btn)?;
 
     // Native Windows 11 WinUI 3 Audio Language MenuFlyout picker
     let audio_btn =
@@ -3209,7 +3521,7 @@ fn build_player_page(
     root.Children()?.Append(&deck)?;
 
     // Escape exits Fullscreen first, or closes the player back to Detail.
-    // Attached to fs_btn with KeyboardAcceleratorPlacementMode::Hidden so no stray tooltip shows.
+    // Attached to focus_anchor with KeyboardAcceleratorPlacementMode::Hidden so no stray tooltip shows.
     if let Ok(esc_accel) = KeyboardAccelerator::new() {
         let _ = esc_accel.SetKey(VirtualKey::Escape);
         let _ = esc_accel.SetModifiers(VirtualKeyModifiers::None);
@@ -3241,9 +3553,9 @@ fn build_player_page(
             Ok(())
         });
         let _ = esc_accel.Invoked(&esc_handler);
-        let _ =
-            fs_btn.SetKeyboardAcceleratorPlacementMode(KeyboardAcceleratorPlacementMode::Hidden);
-        if let Ok(list) = fs_btn.KeyboardAccelerators() {
+        let _ = focus_anchor
+            .SetKeyboardAcceleratorPlacementMode(KeyboardAcceleratorPlacementMode::Hidden);
+        if let Ok(list) = focus_anchor.KeyboardAccelerators() {
             let _ = list.Append(&esc_accel);
         }
     }
@@ -3253,6 +3565,7 @@ fn build_player_page(
     let alive_flag = Arc::clone(&poller_alive);
     let initial_synced = resume_seconds.unwrap_or(0.0).floor() as u64;
     overlay::set_exit_fullscreen_handler(exit_fullscreen_from_overlay);
+    overlay::set_title(title_str);
     PLAYER_UI.with(|slot| {
         *slot.borrow_mut() = Some(PlayerUiHandles {
             video_stage: video_stage.clone(),
@@ -3265,7 +3578,7 @@ fn build_player_page(
             was_fullscreen: !is_fs,
             last_input: Instant::now(),
             last_cursor: crate::mica::cursor_position(),
-            last_playing: Some(true),
+            last_playing: Some(!initial_paused),
             last_elapsed_sec: u64::MAX,
             last_duration_sec: 0,
             last_synced_sec: initial_synced,
@@ -3466,6 +3779,77 @@ fn tick_player_ui() {
             }
         }
     });
+}
+
+fn show_speed_flyout(anchor: &mxc::Button) -> Result<()> {
+    let flyout = mxc::MenuFlyout::new()?;
+    let _ = flyout.SetPlacement(mxc::Primitives::FlyoutPlacementMode::TopEdgeAlignedRight);
+    let items = flyout.Items()?;
+    let current = player::speed();
+
+    for (val, label) in [
+        (0.5, "0.5×"),
+        (0.75, "0.75×"),
+        (1.0, "1.0× (Normal)"),
+        (1.25, "1.25×"),
+        (1.5, "1.5×"),
+        (2.0, "2.0×"),
+    ] {
+        let item = mxc::ToggleMenuFlyoutItem::new()?;
+        item.SetText(&h(label))?;
+        item.SetIsChecked((current - val).abs() < 0.01)?;
+        let btn_ref = anchor.clone();
+        let handler = mux::RoutedEventHandler::new(move |_s, _a| {
+            player::set_speed(val);
+            if let Ok(tb) = styled_text(&format_speed(val), 12.0, TEXT_PRIMARY, Some(FONT_SEMIBOLD))
+            {
+                let _ = btn_ref.SetContent(&tb);
+            }
+            Ok(())
+        });
+        item.Click(&handler)?;
+        items.Append(&item.cast::<mxc::MenuFlyoutItemBase>()?)?;
+    }
+
+    let _ = flyout.ShowAt(&anchor.cast::<mux::FrameworkElement>()?);
+    Ok(())
+}
+
+fn format_speed(speed: f64) -> String {
+    if (speed - speed.round()).abs() < 0.01 {
+        format!("{:.0}×", speed.round())
+    } else if ((speed * 10.0) - (speed * 10.0).round()).abs() < 0.01 {
+        format!("{speed:.1}×")
+    } else {
+        format!("{speed:.2}×")
+    }
+}
+
+fn parse_season_episode_badge(video_id: &str) -> Option<String> {
+    let mut parts = video_id.rsplit(':');
+    let ep: i32 = parts.next()?.parse().ok()?;
+    let season: i32 = parts.next()?.parse().ok()?;
+    if season >= 0 && ep >= 0 {
+        Some(format!("S{season} E{ep}"))
+    } else {
+        None
+    }
+}
+
+fn player_media_title(state: &AppState) -> String {
+    let Some(meta) = state.selected_meta.as_ref() else {
+        return "Now Playing".to_string();
+    };
+    if let Some(vid) = state.selected_video_id.as_deref() {
+        if let Some(ep) = meta.find_video(vid) {
+            if let (Some(s), Some(e)) = (ep.season, ep.episode) {
+                return format!("{} — S{s} E{e}", meta.name);
+            }
+        } else if let Some(badge) = parse_season_episode_badge(vid) {
+            return format!("{} — {badge}", meta.name);
+        }
+    }
+    meta.name.clone()
 }
 
 fn show_audio_language_flyout(anchor: &mxc::Button) -> Result<()> {

@@ -9,7 +9,7 @@ pub mod subtitle;
 
 pub use addon::{AddonManifest, AddonTransport};
 pub use catalog::{Catalog, CatalogItem, CatalogType};
-pub use library::{now_iso8601_utc, LibraryItem, LibraryItemState};
+pub use library::{format_date_short, now_iso8601_utc, LibraryItem, LibraryItemState};
 pub use meta::{
     display_language_name, parse_stremio_protocol_uri, MetaDetail, MetaPreview, Stream, Subtitle,
     Video,

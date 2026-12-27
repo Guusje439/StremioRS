@@ -91,6 +91,13 @@ impl AppState {
         items
     }
 
+    pub fn continue_watching_items(&self) -> Vec<&LibraryItem> {
+        self.active_library_items()
+            .into_iter()
+            .filter(|item| item.is_continue_watching())
+            .collect()
+    }
+
     pub fn filtered_library_items(&self) -> Vec<&LibraryItem> {
         self.active_library_items()
             .into_iter()
@@ -1240,21 +1247,38 @@ impl AppStore {
         }
         let meta =
             meta.ok_or_else(|| anyhow::anyhow!("No metadata found for {}/{}", r#type, id))?;
-        let first_season = meta.seasons().first().copied();
-        let first_video_id = first_season
-            .and_then(|season| {
-                meta.episodes_for_season(season)
-                    .first()
-                    .map(|v| v.id.clone())
-            })
-            .or_else(|| meta.videos.first().map(|v| v.id.clone()));
-        let stream_target_id = first_video_id.clone().unwrap_or_else(|| meta.id.clone());
+        let saved_video = {
+            let state = self.state.read();
+            state
+                .library_item(&meta.id)
+                .and_then(|item| item.state.video_id.as_deref())
+                .and_then(|vid| meta.find_video(vid))
+                .map(|v| (v.season, v.id.clone()))
+        };
+        let (initial_season, initial_video_id) = match saved_video {
+            Some((season, vid)) => (
+                season.or_else(|| meta.seasons().first().copied()),
+                Some(vid),
+            ),
+            None => {
+                let first_season = meta.seasons().first().copied();
+                let first_video_id = first_season
+                    .and_then(|season| {
+                        meta.episodes_for_season(season)
+                            .first()
+                            .map(|v| v.id.clone())
+                    })
+                    .or_else(|| meta.videos.first().map(|v| v.id.clone()));
+                (first_season, first_video_id)
+            }
+        };
+        let stream_target_id = initial_video_id.clone().unwrap_or_else(|| meta.id.clone());
         let stream_type = meta.r#type.clone().unwrap_or(r#type);
 
         self.update_content(|s| {
             s.selected_meta = Some(meta);
-            s.selected_season = first_season;
-            s.selected_video_id = first_video_id;
+            s.selected_season = initial_season;
+            s.selected_video_id = initial_video_id;
             s.loading = false;
             s.status = "Details loaded".to_string();
         });
@@ -1455,6 +1479,7 @@ impl AppStore {
                 warn!("failed to sync removed addon to Stremio account: {:#}", err);
             }
         }
+        let _ = self.load_board().await;
         Ok(())
     }
 }
@@ -1485,6 +1510,8 @@ mod tests {
             imdb_rating: Some("8.7".to_string()),
             runtime: None,
             genres: vec!["Sci-Fi".to_string()],
+            director: vec![],
+            cast: vec![],
             trailers: vec![],
             videos: vec![],
         };
@@ -1612,6 +1639,8 @@ mod tests {
             imdb_rating: Some("8.0".to_string()),
             runtime: Some("155 min".to_string()),
             genres: vec!["Sci-Fi".to_string()],
+            director: vec![],
+            cast: vec![],
             trailers: vec![],
             videos: vec![],
         };
@@ -1623,11 +1652,13 @@ mod tests {
         let snap = store.snapshot();
         assert!(snap.is_in_library("tt1160419"));
         assert!(!snap.is_watched("tt1160419"));
+        assert_eq!(snap.continue_watching_items().len(), 1);
         assert_eq!(snap.resume_position_seconds("tt1160419", None), Some(600.0));
 
         store.toggle_watched(meta.clone()).await.unwrap();
         let snap2 = store.snapshot();
         assert!(snap2.is_watched("tt1160419"));
+        assert_eq!(snap2.continue_watching_items().len(), 0);
         assert_eq!(snap2.watched_count(), 1);
 
         store.clear_progress("tt1160419".to_string()).await.unwrap();

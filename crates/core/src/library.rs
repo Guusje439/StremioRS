@@ -12,6 +12,16 @@ pub fn now_iso8601_utc() -> String {
     format_unix_secs_iso8601(secs)
 }
 
+pub fn format_date_short(iso: &str) -> &str {
+    let trimmed = iso.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 10 && bytes[4] == b'-' && bytes[7] == b'-' {
+        &trimmed[..10]
+    } else {
+        trimmed
+    }
+}
+
 pub fn format_unix_secs_iso8601(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
     let sod = secs % 86_400;
@@ -97,6 +107,15 @@ impl LibraryItem {
                 .unwrap_or(false)
     }
 
+    pub fn is_continue_watching(&self) -> bool {
+        self.is_active()
+            && !self.is_watched()
+            && self
+                .progress_fraction()
+                .map(|pct| pct > 0.0)
+                .unwrap_or(false)
+    }
+
     /// Returns a resumable playback offset in seconds (when between 5s and 95% complete).
     pub fn resume_position_seconds(&self, video_id: Option<&str>) -> Option<f64> {
         if let Some(target_vid) = video_id {
@@ -159,4 +178,42 @@ pub struct LibraryItemState {
     pub watched: Option<String>,
     #[serde(default)]
     pub no_notif: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_date_short_trims_iso_timestamps() {
+        assert_eq!(format_date_short("2026-12-25T14:40:58.000Z"), "2026-12-25");
+        assert_eq!(format_date_short("2026-12-25"), "2026-12-25");
+        assert_eq!(format_date_short("Unknown"), "Unknown");
+    }
+
+    #[test]
+    fn continue_watching_excludes_watched_and_unstarted_items() {
+        let base = LibraryItem {
+            id: "tt1".to_string(),
+            r#type: "movie".to_string(),
+            name: "Item".to_string(),
+            poster: None,
+            poster_shape: None,
+            removed: false,
+            temp: false,
+            ctime: None,
+            mtime: None,
+            state: LibraryItemState::default(),
+        };
+        assert!(!base.is_continue_watching());
+
+        let mut in_progress = base.clone();
+        in_progress.state.time_offset = 60_000;
+        in_progress.state.duration = 600_000;
+        assert!(in_progress.is_continue_watching());
+
+        let mut watched = in_progress.clone();
+        watched.state.flagged_watched = 1;
+        assert!(!watched.is_continue_watching());
+    }
 }
