@@ -11,8 +11,8 @@ pub use addon::{AddonManifest, AddonTransport};
 pub use catalog::{Catalog, CatalogItem, CatalogType};
 pub use library::{format_date_short, now_iso8601_utc, LibraryItem, LibraryItemState};
 pub use meta::{
-    display_language_name, parse_stremio_protocol_uri, MetaDetail, MetaPreview, Stream, Subtitle,
-    Video,
+    display_language_name, is_http_url, parse_stremio_protocol_uri, sanitize_external_uri,
+    MetaDetail, MetaPreview, Stream, Subtitle, Video,
 };
 pub use state::{AppAction, AppEvent, AppState, AppStore, View};
 pub use storage::{

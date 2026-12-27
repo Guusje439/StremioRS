@@ -25,6 +25,8 @@ pub struct AppState {
     pub credentials: StremioCredentials,
     pub preferences: AppPreferences,
     pub addons: Vec<AddonTransport>,
+    /// Addon requested by an external `stremio://` link, awaiting the user's approval.
+    pub pending_addon: Option<AddonTransport>,
     pub catalogs: Vec<Catalog>,
     pub discover_catalogs: Vec<Catalog>,
     pub discover_type: String,
@@ -55,6 +57,7 @@ impl Default for AppState {
             credentials: StremioCredentials::default(),
             preferences: AppPreferences::default(),
             addons: Vec::new(),
+            pending_addon: None,
             catalogs: Vec::new(),
             discover_catalogs: Vec::new(),
             discover_type: "movie".to_string(),
@@ -310,6 +313,8 @@ pub enum AppAction {
     HandleProtocolUri {
         uri: String,
     },
+    ConfirmPendingAddon,
+    DismissPendingAddon,
     UpdatePreferences {
         backdrop: Option<BackdropPreference>,
         mica_alt: Option<bool>,
@@ -504,12 +509,21 @@ impl AppStore {
             AppAction::RemoveAddon { addon_id } => self.remove_addon(addon_id).await?,
             AppAction::HandleProtocolUri { uri } => {
                 if let Some(manifest_url) = parse_stremio_protocol_uri(&uri) {
-                    info!("Installing addon from protocol URI: {manifest_url}");
-                    self.add_addon(manifest_url).await?;
+                    self.request_addon_approval(manifest_url).await?;
                 } else {
                     warn!("Ignoring unsupported protocol URI: {uri}");
                 }
             }
+            AppAction::ConfirmPendingAddon => {
+                let pending = self.state.read().pending_addon.clone();
+                if let Some(addon) = pending {
+                    self.install_addon(addon).await?;
+                }
+            }
+            AppAction::DismissPendingAddon => self.update_content(|s| {
+                s.pending_addon = None;
+                s.status = "Addon not installed".to_string();
+            }),
             AppAction::UpdatePreferences {
                 backdrop,
                 mica_alt,
@@ -628,8 +642,13 @@ impl AppStore {
         }
 
         self.persist_current_state();
-        self.load_board().await?;
-        Ok(())
+        let result = self.load_board().await;
+        // A startup `stremio://` link can be handled before bootstrap: loading the board must not
+        // hide its approval prompt.
+        if self.state.read().pending_addon.is_some() {
+            self.update_content(|s| s.navigate_to(View::Addons));
+        }
+        result
     }
 
     async fn login(&self, email: String, password: String) -> Result<()> {
@@ -1440,6 +1459,19 @@ impl AppStore {
         Ok(())
     }
 
+    /// Any website can open a `stremio://` link, so the addon is only fetched for review here.
+    /// Installing it requires an explicit `ConfirmPendingAddon` from the user.
+    async fn request_addon_approval(&self, manifest_url: String) -> Result<()> {
+        let addon = self.api.fetch_addon(manifest_url.trim()).await?;
+        info!("Addon from protocol URI awaiting approval: {manifest_url}");
+        self.update_content(|s| {
+            s.pending_addon = Some(addon);
+            s.status = "Review addon before installing".to_string();
+            s.navigate_to(View::Addons);
+        });
+        Ok(())
+    }
+
     async fn add_addon(&self, manifest_url: String) -> Result<()> {
         self.update_status(|s| {
             s.loading = true;
@@ -1447,8 +1479,13 @@ impl AppStore {
             s.error = None;
         });
         let addon = self.api.fetch_addon(manifest_url.trim()).await?;
+        self.install_addon(addon).await
+    }
+
+    async fn install_addon(&self, addon: AddonTransport) -> Result<()> {
         self.api.clear_cache();
         self.update_content(|s| {
+            s.pending_addon = None;
             if let Some(existing) = s
                 .addons
                 .iter_mut()
@@ -1503,6 +1540,63 @@ impl AppStore {
 mod tests {
     use super::*;
     use crate::addon::{AddonCatalog, AddonCatalogExtra, AddonManifest};
+
+    #[tokio::test]
+    async fn protocol_addon_requires_confirmation_before_install() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut socket in listener.incoming().flatten() {
+                let _ = socket.read(&mut [0u8; 2048]);
+                let body = r#"{"id":"test.addon","name":"Test","version":"1.0.0"}"#;
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+
+        let dir =
+            std::env::temp_dir().join(format!("stremio-rs-addon-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store =
+            AppStore::with_storage_path(tokio::runtime::Handle::current(), dir.join("state.json"))
+                .expect("store should initialize");
+        let installed = |store: &AppStore| {
+            let state = store.snapshot();
+            state.addons.iter().any(|a| a.manifest.id == "test.addon")
+        };
+        let link = AppAction::HandleProtocolUri {
+            uri: format!("stremio://http://127.0.0.1:{port}/manifest.json"),
+        };
+
+        store.handle(link.clone()).await.unwrap();
+        assert!(store.snapshot().pending_addon.is_some());
+        assert_eq!(store.snapshot().active_view, View::Addons);
+        assert!(!installed(&store));
+
+        store.handle(AppAction::DismissPendingAddon).await.unwrap();
+        assert!(store.snapshot().pending_addon.is_none());
+        store.handle(AppAction::ConfirmPendingAddon).await.unwrap();
+        assert!(!installed(&store));
+
+        store.handle(link.clone()).await.unwrap();
+        // Board loading afterwards depends on the network; only the install matters here.
+        let _ = store.handle(AppAction::ConfirmPendingAddon).await;
+        assert!(installed(&store));
+        assert!(store.snapshot().pending_addon.is_none());
+
+        // Bootstrap finishing after the link must leave the approval prompt visible.
+        store.handle(link).await.unwrap();
+        let _ = store.handle(AppAction::Bootstrap).await;
+        assert!(store.snapshot().pending_addon.is_some());
+        assert_eq!(store.snapshot().active_view, View::Addons);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[tokio::test]
     async fn toggle_library_item_persists_and_toggles() {

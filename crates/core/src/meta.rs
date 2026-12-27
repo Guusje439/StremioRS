@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -334,9 +335,51 @@ pub fn parse_stremio_protocol_uri(uri: &str) -> Option<String> {
     }
 }
 
+/// Returns true for `http(s)` URLs, the only kind addon-supplied media, image, and subtitle
+/// links may use. Rejects `file://`, UNC, and local paths, which could leak NTLM credentials.
+pub fn is_http_url(value: &str) -> bool {
+    Url::parse(value.trim()).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+}
+
+/// Validates a link before it is handed to the Windows shell, returning its normalized form.
+/// Stream links come from untrusted addons, and `ShellExecuteW` would run local or UNC
+/// executables and arbitrary protocol handlers, so only known-safe schemes are allowed.
+pub fn sanitize_external_uri(uri: &str) -> Option<String> {
+    let url = Url::parse(uri.trim()).ok()?;
+    matches!(url.scheme(), "http" | "https" | "magnet").then(|| url.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn external_uris_are_limited_to_safe_schemes() {
+        for ok in [
+            "https://example.com/watch?v=1",
+            "http://127.0.0.1:11470/abc/0",
+            "magnet:?xt=urn:btih:0123456789abcdef",
+        ] {
+            assert_eq!(sanitize_external_uri(ok).as_deref(), Some(ok));
+        }
+        for bad in [
+            r"C:\Windows\System32\calc.exe",
+            r"\\evil.example\share\payload.exe",
+            "//evil.example/share/payload.exe",
+            "file:///C:/Windows/System32/calc.exe",
+            "file://evil.example/share/payload.exe",
+            "FILE://evil.example/share/payload.exe",
+            "calc.exe",
+            "search-ms:query=x",
+            "javascript:alert(1)",
+            "",
+        ] {
+            assert_eq!(sanitize_external_uri(bad), None, "{bad}");
+            assert!(!is_http_url(bad), "{bad}");
+        }
+        assert!(is_http_url("HTTPS://example.com/poster.jpg"));
+        assert!(!is_http_url("magnet:?xt=urn:btih:0123456789abcdef"));
+    }
 
     #[test]
     fn seasons_put_regular_before_specials() {
