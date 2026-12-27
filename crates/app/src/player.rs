@@ -1,380 +1,303 @@
-use crate::dx12::Dx12SwapChain;
+use crate::mpv::{MpvPlayer, MpvTrackInfo};
 use std::cell::RefCell;
-use windows::core::{IInspectable, IUnknown, Interface, Result, HSTRING};
-use windows::Foundation::{TimeSpan, TypedEventHandler, Uri};
-use windows::Graphics::DirectX::Direct3D11::IDirect3DSurface;
-use windows::Media::Core::MediaSource;
-use windows::Media::MediaPlaybackType;
-use windows::Media::Playback::{MediaPlaybackState, MediaPlayer, MediaPlayerFailedEventArgs};
-use windows::Storage::Streams::RandomAccessStreamReference;
-use windows::Win32::Foundation::BOOL;
-use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
-use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Resource, D3D11_BIND_RENDER_TARGET,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-};
-use windows::Win32::Graphics::Direct3D11on12::{
-    D3D11On12CreateDevice, ID3D11On12Device, D3D11_RESOURCE_FLAGS,
-};
-use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_PRESENT;
-use windows::Win32::Graphics::Dxgi::{IDXGISurface, IDXGISwapChain3, DXGI_MATRIX_3X2_F};
-use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11SurfaceFromDXGISurface;
-use windows_app::Microsoft::UI::Xaml::Controls::SwapChainPanel;
+use std::sync::{Mutex, OnceLock};
+use stremio_core_rs::display_language_name;
+use windows::Win32::Foundation::HWND;
 
-const TICKS_PER_SECOND: i64 = 10_000_000;
+#[derive(Debug, Clone)]
+pub struct MediaTrack {
+    pub id: i64,
+    pub label: String,
+    pub selected: bool,
+}
+
+#[derive(Default)]
+struct ExternalSubtitleState {
+    active_url: Option<String>,
+}
+
+static EXTERNAL_SUBS: OnceLock<Mutex<ExternalSubtitleState>> = OnceLock::new();
 
 thread_local! {
-    static NATIVE_PLAYER: RefCell<Option<Dx12VideoPlayer>> = RefCell::new(None);
+    static NATIVE_PLAYER: RefCell<Option<MpvPlayer>> = RefCell::new(None);
+    static CURRENT_URL: RefCell<String> = RefCell::new(String::new());
 }
 
-/// Zero-copy DirectX 12 frame sink backed by `IDXGISwapChain3` backbuffers wrapped via `ID3D11On12Device`
-/// so Windows Media Foundation can copy GPU-decoded video frames directly onto the DirectX 12 command queue.
-struct Dx12FrameSink {
-    swap_chain: IDXGISwapChain3,
-    d3d11on12: ID3D11On12Device,
-    d3d11_context: ID3D11DeviceContext,
-    wrapped_buffers: Vec<[Option<ID3D11Resource>; 1]>,
-    surfaces: Vec<IDirect3DSurface>,
+fn external_subs_cache() -> &'static Mutex<ExternalSubtitleState> {
+    EXTERNAL_SUBS.get_or_init(|| Mutex::new(ExternalSubtitleState::default()))
 }
 
-// SAFETY: The D3D11On12 device runs with `ID3D11Multithread::SetMultithreadProtected(true)` over our
-// thread-safe DirectX 12 `ID3D12CommandQueue`, and DXGI / WinRT `IDirect3DSurface` interfaces are agile.
-unsafe impl Send for Dx12FrameSink {}
-
-impl Dx12FrameSink {
-    fn copy_and_present(&self, mp: &MediaPlayer) {
-        unsafe {
-            let index = self.swap_chain.GetCurrentBackBufferIndex() as usize;
-            let Some(resources) = self.wrapped_buffers.get(index) else {
-                return;
-            };
-            let Some(surface) = self.surfaces.get(index) else {
-                return;
-            };
-
-            self.d3d11on12.AcquireWrappedResources(resources);
-            let copied = mp.CopyFrameToVideoSurface(surface).is_ok();
-            self.d3d11on12.ReleaseWrappedResources(resources);
-            if copied {
-                // Flush directly onto the DirectX 12 queue and present with SyncInterval=0 so
-                // Media Foundation's paced video clock never stalls waiting for VSync while DWM
-                // composes the FLIP_DISCARD swap chain tear-free.
-                self.d3d11_context.Flush();
-                let _ = self.swap_chain.Present(0, 0);
-            }
-        }
-    }
-}
-
-struct Dx12VideoPlayer {
-    dx12: Dx12SwapChain,
-    _d3d11_device: ID3D11Device,
-    media_player: MediaPlayer,
-    current_url: String,
-    muted: bool,
-}
-
-impl Dx12VideoPlayer {
-    fn create(panel: &SwapChainPanel) -> Result<Self> {
-        // 1. Create the primary DirectX 12 device, direct command queue, and composition IDXGISwapChain3.
-        let dx12 = Dx12SwapChain::new(panel)?;
-
-        unsafe {
-            // 2. Attach a zero-copy D3D11On12 interop bridge onto our DirectX 12 device & command queue
-            //    so WinRT MediaPlayer::CopyFrameToVideoSurface writes straight into our DX12 backbuffers.
-            let mut d3d11_device: Option<ID3D11Device> = None;
-            let mut d3d11_context: Option<ID3D11DeviceContext> = None;
-            let queues = [Some(dx12.queue.cast::<IUnknown>()?)];
-            let feature_levels = [D3D_FEATURE_LEVEL_11_0];
-            D3D11On12CreateDevice(
-                &dx12.device,
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT.0,
-                &feature_levels,
-                &queues,
-                0,
-                &mut d3d11_device,
-                &mut d3d11_context,
-                std::ptr::null_mut(),
-            )?;
-
-            let d3d11_device = d3d11_device
-                .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
-            let d3d11_context = d3d11_context
-                .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
-
-            if let Ok(mt) = d3d11_device.cast::<ID3D11Multithread>() {
-                let _ = mt.SetMultithreadProtected(BOOL(1));
-            }
-
-            let d3d11on12: ID3D11On12Device = d3d11_device.cast()?;
-            let flags = D3D11_RESOURCE_FLAGS {
-                BindFlags: D3D11_BIND_RENDER_TARGET.0,
-                ..Default::default()
-            };
-
-            let mut wrapped_buffers = Vec::with_capacity(dx12.buffers.len());
-            let mut surfaces = Vec::with_capacity(dx12.buffers.len());
-            for backbuffer in &dx12.buffers {
-                let mut wrapped: Option<ID3D11Resource> = None;
-                d3d11on12.CreateWrappedResource(
-                    backbuffer,
-                    &flags,
-                    D3D12_RESOURCE_STATE_PRESENT,
-                    D3D12_RESOURCE_STATE_PRESENT,
-                    &mut wrapped,
-                )?;
-                let wrapped = wrapped.ok_or_else(|| {
-                    windows::core::Error::from(windows::Win32::Foundation::E_FAIL)
-                })?;
-                let dxgi_surface: IDXGISurface = wrapped.cast()?;
-                let winrt_surface = CreateDirect3D11SurfaceFromDXGISurface(&dxgi_surface)?
-                    .cast::<IDirect3DSurface>()?;
-                wrapped_buffers.push([Some(wrapped)]);
-                surfaces.push(winrt_surface);
-            }
-
-            let media_player = MediaPlayer::new()?;
-            media_player.SetIsVideoFrameServerEnabled(true)?;
-            media_player.SetAutoPlay(true)?;
-
-            let sink = Dx12FrameSink {
-                swap_chain: dx12.swap_chain.clone(),
-                d3d11on12,
-                d3d11_context,
-                wrapped_buffers,
-                surfaces,
-            };
-            let frame_handler =
-                TypedEventHandler::<MediaPlayer, IInspectable>::new(move |sender, _args| {
-                    if let Some(mp) = sender {
-                        sink.copy_and_present(mp);
-                    }
-                    Ok(())
-                });
-            media_player.VideoFrameAvailable(&frame_handler)?;
-
-            let failed_handler = TypedEventHandler::<MediaPlayer, MediaPlayerFailedEventArgs>::new(
-                move |_sender, args| {
-                    if let Some(args) = args {
-                        let msg = args
-                            .ErrorMessage()
-                            .map(|m| m.to_string_lossy())
-                            .unwrap_or_default();
-                        let code = args
-                            .ExtendedErrorCode()
-                            .map(|hr| hr.0)
-                            .unwrap_or_default();
-                        tracing::warn!("Media playback error (0x{:08x}): {}", code, msg);
-                    }
-                    Ok(())
-                },
-            );
-            let _ = media_player.MediaFailed(&failed_handler);
-
-            Ok(Self {
-                dx12,
-                _d3d11_device: d3d11_device,
-                media_player,
-                current_url: String::new(),
-                muted: false,
-            })
-        }
-    }
-
-    fn load_and_play(&mut self, url: &str, title: &str, poster_url: Option<&str>) -> Result<()> {
-        if self.current_url == url {
-            let _ = self.media_player.Play();
-            return Ok(());
-        }
-        let uri = Uri::CreateUri(&HSTRING::from(url))?;
-        let source = MediaSource::CreateFromUri(&uri)?;
-        self.media_player.SetSource(&source)?;
-        self.update_smtc(title, poster_url);
-        self.media_player.Play()?;
-        self.current_url = url.to_string();
-        tracing::info!("Started native hardware-accelerated playback: {title}");
-        Ok(())
-    }
-
-    fn update_smtc(&self, title: &str, poster_url: Option<&str>) {
-        if let Ok(smtc) = self.media_player.SystemMediaTransportControls() {
-            let _ = smtc.SetIsEnabled(true);
-            let _ = smtc.SetIsPlayEnabled(true);
-            let _ = smtc.SetIsPauseEnabled(true);
-            if let Ok(updater) = smtc.DisplayUpdater() {
-                let _ = updater.SetType(MediaPlaybackType::Video);
-                if let Ok(props) = updater.VideoProperties() {
-                    let _ = props.SetTitle(&HSTRING::from(title));
-                    let _ = props.SetSubtitle(&HSTRING::from("StremioRS"));
-                }
-                if let Some(poster) = poster_url {
-                    if let Ok(uri) = Uri::CreateUri(&HSTRING::from(poster)) {
-                        if let Ok(thumb) = RandomAccessStreamReference::CreateFromUri(&uri) {
-                            let _ = updater.SetThumbnail(&thumb);
-                        }
-                    }
-                }
-                let _ = updater.Update();
-            }
-        }
-    }
-}
-
+/// Starts playback through libmpv. The mpv context and its video host HWND survive page
+/// re-renders (fullscreen toggles, state updates): same URL keeps playing untouched,
+/// a different URL is loaded into the existing context without recreating the device.
 pub fn attach_and_play(
-    panel: &SwapChainPanel,
+    parent_hwnd: HWND,
     url: &str,
     title: &str,
-    poster_url: Option<&str>,
-) -> Result<()> {
+    _stream_hint: &str,
+    _poster_url: Option<&str>,
+    resume_seconds: Option<f64>,
+) -> windows::core::Result<()> {
     NATIVE_PLAYER.with(|slot| {
         let mut guard = slot.borrow_mut();
-        if let Some(existing) = guard.take() {
-            let _ = existing.media_player.Pause();
-            let _ = existing.media_player.Close();
+        let same_url = CURRENT_URL.with(|u| u.borrow().as_str() == url);
+
+        if same_url {
+            if guard.is_some() {
+                // Page re-render (e.g. fullscreen toggle): keep playing, bounds are
+                // re-synced by the new page's layout handlers.
+                return Ok(());
+            }
         }
-        let mut player = Dx12VideoPlayer::create(panel)?;
-        player.load_and_play(url, title, poster_url)?;
-        *guard = Some(player);
-        Ok(())
+
+        if let Some(existing) = guard.as_ref() {
+            if !same_url {
+                existing.load_url(url);
+                CURRENT_URL.with(|u| *u.borrow_mut() = url.to_string());
+                clear_external_subtitles();
+                tracing::info!("Switched libmpv stream: {title}");
+                return Ok(());
+            }
+        }
+
+        *guard = None;
+        match MpvPlayer::try_create(parent_hwnd, url, title, resume_seconds) {
+            Ok(Some(player)) => {
+                *guard = Some(player);
+                CURRENT_URL.with(|u| *u.borrow_mut() = url.to_string());
+                clear_external_subtitles();
+                Ok(())
+            }
+            Ok(None) => Err(windows::core::Error::from(
+                windows::Win32::Foundation::E_FAIL,
+            )),
+            Err(err) => Err(err),
+        }
     })
+}
+
+/// Positions the libmpv video host HWND. Coordinates are DIPs relative to the main
+/// window's client area; conversion to physical pixels happens inside mpv.rs.
+pub fn set_video_bounds(x: f64, y: f64, w: f64, h: f64) {
+    NATIVE_PLAYER.with(|slot| {
+        if let Some(player) = slot.borrow().as_ref() {
+            player.set_bounds_dips(x, y, w, h);
+        }
+    });
+}
+
+/// Pins the libmpv host HWND to the main window's full client area (physical
+/// pixels); used for fullscreen playback with hidden chrome.
+pub fn fill_client_area() {
+    NATIVE_PLAYER.with(|slot| {
+        if let Some(player) = slot.borrow().as_ref() {
+            player.fill_client_area();
+        }
+    });
 }
 
 pub fn toggle_play_pause() -> bool {
     NATIVE_PLAYER.with(|slot| {
         let guard = slot.borrow();
-        let Some(player) = guard.as_ref() else {
-            return false;
-        };
-        let is_playing = player
-            .media_player
-            .PlaybackSession()
-            .and_then(|s| s.PlaybackState())
-            .map(|st| st == MediaPlaybackState::Playing)
-            .unwrap_or(false);
-        if is_playing {
-            let _ = player.media_player.Pause();
-            false
-        } else {
-            let _ = player.media_player.Play();
-            true
-        }
+        guard
+            .as_ref()
+            .map(|p| p.toggle_play_pause())
+            .unwrap_or(false)
     })
 }
 
 pub fn seek_relative(delta_seconds: i64) {
     NATIVE_PLAYER.with(|slot| {
-        let guard = slot.borrow();
-        let Some(player) = guard.as_ref() else {
-            return;
-        };
-        if let Ok(session) = player.media_player.PlaybackSession() {
-            if let Ok(pos) = session.Position() {
-                let target = (pos.Duration + delta_seconds * TICKS_PER_SECOND).max(0);
-                let _ = session.SetPosition(TimeSpan { Duration: target });
-            }
+        if let Some(player) = slot.borrow().as_ref() {
+            player.seek_relative(delta_seconds);
         }
     });
 }
 
 pub fn seek_to_seconds(seconds: f64) {
     NATIVE_PLAYER.with(|slot| {
-        let guard = slot.borrow();
-        let Some(player) = guard.as_ref() else {
-            return;
-        };
-        if let Ok(session) = player.media_player.PlaybackSession() {
-            let target = (seconds.max(0.0) * TICKS_PER_SECOND as f64) as i64;
-            let _ = session.SetPosition(TimeSpan { Duration: target });
+        if let Some(player) = slot.borrow().as_ref() {
+            player.seek_to_seconds(seconds);
         }
     });
 }
 
 pub fn set_volume(volume: f64) {
     NATIVE_PLAYER.with(|slot| {
-        let mut guard = slot.borrow_mut();
-        let Some(player) = guard.as_mut() else {
-            return;
-        };
-        let clamped = volume.clamp(0.0, 1.0);
-        if clamped > 0.0 && player.muted {
-            player.muted = false;
-            let _ = player.media_player.SetIsMuted(false);
+        if let Some(player) = slot.borrow_mut().as_mut() {
+            player.set_volume(volume);
         }
-        let _ = player.media_player.SetVolume(clamped);
     });
 }
 
-/// Returns `(position_seconds, duration_seconds, is_playing)` for live Windows 11 player UI updates.
+pub fn volume() -> f64 {
+    NATIVE_PLAYER.with(|slot| slot.borrow().as_ref().map(|p| p.volume()).unwrap_or(1.0))
+}
+
+pub fn is_paused() -> bool {
+    NATIVE_PLAYER.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|p| p.is_paused())
+            .unwrap_or(false)
+    })
+}
+
+pub fn speed() -> f64 {
+    NATIVE_PLAYER.with(|slot| slot.borrow().as_ref().map(|p| p.speed()).unwrap_or(1.0))
+}
+
+pub fn set_speed(speed: f64) {
+    NATIVE_PLAYER.with(|slot| {
+        if let Some(player) = slot.borrow().as_ref() {
+            player.set_speed(speed);
+        }
+    });
+}
+
+/// Returns `(position_seconds, duration_seconds, is_playing)` for live player UI updates.
 pub fn playback_progress() -> Option<(f64, f64, bool)> {
+    NATIVE_PLAYER.with(|slot| slot.borrow().as_ref().and_then(|p| p.playback_progress()))
+}
+
+/// One-shot diagnostic snapshot of the active libmpv decode/render pipeline
+/// (vo/ao, active hardware decoder, codecs, resolution, audio format).
+pub fn playback_diagnostics() -> Option<String> {
     NATIVE_PLAYER.with(|slot| {
         let guard = slot.borrow();
         let player = guard.as_ref()?;
-        let session = player.media_player.PlaybackSession().ok()?;
-        let pos = session.Position().ok()?.Duration.max(0) as f64 / TICKS_PER_SECOND as f64;
-        let dur = session
-            .NaturalDuration()
-            .ok()
-            .map(|d| d.Duration.max(0) as f64 / TICKS_PER_SECOND as f64)
-            .unwrap_or(0.0);
-        let is_playing = session
-            .PlaybackState()
-            .map(|st| st == MediaPlaybackState::Playing)
-            .unwrap_or(false);
-        Some((pos, dur, is_playing))
+        let pairs = player.diagnostics();
+        if pairs.is_empty() {
+            return None;
+        }
+        Some(
+            pairs
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(" "),
+        )
     })
 }
 
 pub fn toggle_mute() -> bool {
     NATIVE_PLAYER.with(|slot| {
-        let mut guard = slot.borrow_mut();
-        let Some(player) = guard.as_mut() else {
-            return false;
-        };
-        player.muted = !player.muted;
-        let _ = player.media_player.SetIsMuted(player.muted);
-        player.muted
+        slot.borrow_mut()
+            .as_mut()
+            .map(|p| p.toggle_mute())
+            .unwrap_or(false)
     })
 }
 
-pub fn update_viewport(width: f64, height: f64, scale_x: f32, scale_y: f32) {
-    if width <= 1.0 || height <= 1.0 {
-        return;
-    }
+pub fn is_muted() -> bool {
+    NATIVE_PLAYER.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|p| p.is_muted())
+            .unwrap_or(false)
+    })
+}
+
+fn map_tracks(tracks: &[MpvTrackInfo], kind: &str) -> Vec<MediaTrack> {
+    tracks
+        .iter()
+        .filter(|t| t.kind == kind)
+        .map(|t| {
+            let lang_name = if t.lang.trim().is_empty() {
+                String::new()
+            } else {
+                display_language_name(&t.lang)
+            };
+            let mut title = match (lang_name.is_empty(), t.title.trim().is_empty()) {
+                (false, false) if !t.title.trim().eq_ignore_ascii_case(&lang_name) => {
+                    format!("{lang_name} — {}", t.title.trim())
+                }
+                (false, _) => lang_name,
+                (true, false) => t.title.trim().to_string(),
+                (true, true) => format!("{} Track {}", kind, t.id),
+            };
+            if !t.codec.is_empty() {
+                title.push_str(&format!(" ({})", t.codec));
+            }
+            MediaTrack {
+                id: t.id,
+                label: title,
+                selected: t.selected,
+            }
+        })
+        .collect()
+}
+
+pub fn audio_tracks() -> Vec<MediaTrack> {
     NATIVE_PLAYER.with(|slot| {
         let guard = slot.borrow();
-        let Some(player) = guard.as_ref() else {
-            return;
-        };
-        // DXGI composition swap chain maps backbuffer pixels to SwapChainPanel coordinates via matrix transform.
-        let sx = (width as f32 * scale_x.max(1.0)) / crate::dx12::WIDTH as f32;
-        let sy = (height as f32 * scale_y.max(1.0)) / crate::dx12::HEIGHT as f32;
-        // Preserve 16:9 aspect ratio and center letterbox/pillarbox inside the panel.
-        let uniform = sx.min(sy).max(0.01);
-        let rendered_w = crate::dx12::WIDTH as f32 * uniform;
-        let rendered_h = crate::dx12::HEIGHT as f32 * uniform;
-        let panel_w = width as f32 * scale_x.max(1.0);
-        let panel_h = height as f32 * scale_y.max(1.0);
-        let offset_x = ((panel_w - rendered_w) * 0.5).max(0.0);
-        let offset_y = ((panel_h - rendered_h) * 0.5).max(0.0);
-        let matrix = DXGI_MATRIX_3X2_F {
-            _11: uniform / scale_x.max(1.0),
-            _12: 0.0,
-            _21: 0.0,
-            _22: uniform / scale_y.max(1.0),
-            _31: offset_x / scale_x.max(1.0),
-            _32: offset_y / scale_y.max(1.0),
-        };
-        unsafe {
-            let _ = player.dx12.swap_chain.SetMatrixTransform(&matrix);
+        guard
+            .as_ref()
+            .map(|p| map_tracks(&p.track_list(), "audio"))
+            .unwrap_or_default()
+    })
+}
+
+pub fn select_audio_track(track_id: i64) {
+    NATIVE_PLAYER.with(|slot| {
+        if let Some(player) = slot.borrow().as_ref() {
+            player.select_audio_track(Some(track_id));
         }
     });
 }
 
-pub fn shutdown() {
+pub fn subtitle_tracks() -> Vec<MediaTrack> {
     NATIVE_PLAYER.with(|slot| {
-        if let Some(player) = slot.borrow_mut().take() {
-            let _ = player.media_player.Pause();
-            let _ = player.media_player.Close();
+        let guard = slot.borrow();
+        guard
+            .as_ref()
+            .map(|p| map_tracks(&p.track_list(), "sub"))
+            .unwrap_or_default()
+    })
+}
+
+pub fn select_subtitle_track(track_id: Option<i64>) {
+    if track_id.is_none() {
+        clear_external_subtitles();
+    }
+    NATIVE_PLAYER.with(|slot| {
+        if let Some(player) = slot.borrow().as_ref() {
+            player.select_subtitle_track(track_id);
         }
+    });
+}
+
+pub fn active_external_subtitle_url() -> Option<String> {
+    external_subs_cache()
+        .lock()
+        .ok()
+        .and_then(|s| s.active_url.clone())
+}
+
+/// External Stremio addon subtitles are loaded straight into libmpv (`sub-add`), which
+/// fetches and renders them with libass — crisp native subtitle rendering, no overlay.
+pub fn add_external_subtitle(url: &str, title: &str, _lang: &str) {
+    select_subtitle_track(None);
+    if let Ok(mut state) = external_subs_cache().lock() {
+        state.active_url = Some(url.to_string());
+    }
+    NATIVE_PLAYER.with(|slot| {
+        if let Some(player) = slot.borrow().as_ref() {
+            player.add_external_subtitle(url, title);
+        }
+    });
+}
+
+fn clear_external_subtitles() {
+    if let Ok(mut state) = external_subs_cache().lock() {
+        state.active_url = None;
+    }
+}
+
+pub fn shutdown() {
+    clear_external_subtitles();
+    CURRENT_URL.with(|u| u.borrow_mut().clear());
+    NATIVE_PLAYER.with(|slot| {
+        let _ = slot.borrow_mut().take();
     });
 }

@@ -1,8 +1,10 @@
 #![windows_subsystem = "windows"]
 
-mod dx12;
 mod mica;
+mod mpv;
+mod overlay;
 mod player;
+mod theme;
 mod ui;
 
 use anyhow::Result;
@@ -157,6 +159,7 @@ fn runtime_handle() -> Result<tokio::runtime::Handle> {
 
 fn run() -> Result<()> {
     let runtime = runtime_handle()?;
+    theme::refresh_from_system();
     let store = AppStore::new(runtime)?;
     store.dispatch(AppAction::Bootstrap);
 
@@ -179,7 +182,6 @@ fn run() -> Result<()> {
     }));
     ui::shutdown_ui();
     player::shutdown();
-    dx12::shutdown();
     if let Some(bootstrap) = bootstrap {
         bootstrap.uninitialize();
     }

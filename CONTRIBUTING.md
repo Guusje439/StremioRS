@@ -16,8 +16,8 @@ Thank you for your interest in contributing to **StremioRS**!
    git clone https://github.com/Guusje439/StremioRS.git
    cd StremioRS
    ```
-2. Read [`AGENTS.md`](AGENTS.md) and [`HANDOFF.md`](HANDOFF.md) for architecture details and WinUI 3 / DirectX 12 invariants.
-3. Run formatting, tests, and a local build:
+2. Read [`AGENTS.md`](AGENTS.md) and [`HANDOFF.md`](HANDOFF.md) for architecture details and WinUI 3 / libmpv invariants.
+3. Run formatting, tests, and a local build (place `libmpv-2.dll` next to the release `.exe` for playback — CI downloads it automatically from `shinchiro/mpv-winbuild-cmake`):
    ```powershell
    cargo fmt --all -- --check
    cargo test -p stremio-core-rs

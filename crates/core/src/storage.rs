@@ -8,11 +8,33 @@ use tracing::warn;
 
 pub const DEFAULT_STREAMING_SERVER_URL: &str = "http://127.0.0.1:11470";
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum BackdropPreference {
+    #[default]
+    Acrylic,
+    MicaAlt,
+    MicaBase,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AppPreferences {
+    #[serde(default)]
+    pub backdrop: BackdropPreference,
     #[serde(default = "default_mica_alt")]
     pub mica_alt: bool,
+    #[serde(default)]
+    pub theme: ThemePreference,
     #[serde(default = "default_streaming_server_url")]
     pub streaming_server_url: String,
     #[serde(default = "default_window_width")]
@@ -40,7 +62,9 @@ fn default_window_height() -> i32 {
 impl Default for AppPreferences {
     fn default() -> Self {
         Self {
+            backdrop: BackdropPreference::default(),
             mica_alt: default_mica_alt(),
+            theme: ThemePreference::default(),
             streaming_server_url: default_streaming_server_url(),
             window_width: default_window_width(),
             window_height: default_window_height(),
@@ -154,6 +178,7 @@ mod tests {
             credentials: StremioCredentials {
                 auth_key: Some("secret-token".to_string()),
                 email: Some("user@example.com".to_string()),
+                profile: None,
             },
             addons: vec![AddonTransport::new(
                 "https://v3-cinemeta.strem.io/manifest.json",
@@ -183,7 +208,9 @@ mod tests {
                 state: Default::default(),
             }],
             preferences: AppPreferences {
+                backdrop: BackdropPreference::MicaBase,
                 mica_alt: false,
+                theme: ThemePreference::Dark,
                 streaming_server_url: "http://127.0.0.1:11470".to_string(),
                 window_width: 1440,
                 window_height: 900,
@@ -199,6 +226,7 @@ mod tests {
         assert_eq!(loaded.addons.len(), 1);
         assert_eq!(loaded.library.len(), 1);
         assert_eq!(loaded.library[0].id, "tt0133093");
+        assert_eq!(loaded.preferences.backdrop, BackdropPreference::MicaBase);
         assert!(!loaded.preferences.mica_alt);
         assert_eq!(loaded.preferences.window_width, 1440);
 
