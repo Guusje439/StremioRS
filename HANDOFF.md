@@ -6,7 +6,7 @@
 
 - **GitHub Repository**: <https://github.com/Guusje439/StremioRS> (Public, default branch: `main`)
 - **Primary Target**: Windows 11 (`x86_64-pc-windows-msvc`, `MinVersion 10.0.22000.0`, `MaxVersionTested 10.0.26100.0`)
-- **Rust Toolchain**: `1.88.0` (pinned in `rust-toolchain.toml`, components: `rustfmt`)
+- **Rust Toolchain**: `1.100.0` (pinned in `rust-toolchain.toml`, components: `rustfmt`)
 - **UI Stack**: WinUI 3 (`windows = "0.37"` + `windows-app` rev `52afa56f582e84601b69237431239b5b3ac1c071`), Windows App Runtime 1.8 (`Microsoft.WindowsAppRuntime.1.8`), Windows 11 `MicaController` (`Base` / `BaseAlt`) with `DesktopAcrylicController` & DWM fallbacks, Per-Monitor V2 DPI awareness (embedded manifest + runtime), and system theme adaptation (light/dark + accent).
 - **Playback Stack**: **libmpv** (`libmpv-2.dll`, bundled beside the exe and inside the MSIX) — `vo=gpu-next` with `gpu-api=d3d11` and `hwdec=auto` hardware decoding, `ao=wasapi` audio, embedded into a Win32 child HWND via the `wid` option. Bundled ffmpeg decodes HEVC/AV1/TrueHD/Atmos/DTS/AAC/Opus/FLAC without MS Store codec extensions. Fullscreen controls are translucent layered Direct2D overlay windows (`overlay.rs`).
 - **Packaging**: Windows MSIX (`Guusje439.StremioRS`) with `makepri.exe` (`resources.pri` + `scale-200` + `targetsize-*_altform-unplated` icons), `makeappx.exe`, and `signtool.exe`.
@@ -21,7 +21,7 @@
 | **Default Branch** | `main` (uses SHA-256 Git object format; all workflows set `GIT_DEFAULT_HASH: sha256`) |
 | **Workflows** | `.github/workflows/ci.yml` (PR checks), `.github/workflows/windows-installer.yml` (`main` push x64 MSIX build), `.github/workflows/release.yml` (`v*.*.*` GitHub Release publisher) |
 | **Runner** | `windows-latest` |
-| **CI Steps** | 1. Checkout<br>2. Install Rust `1.88.0` (`x86_64-pc-windows-msvc`, `rustfmt`)<br>3. `Swatinem/rust-cache@v2` (`windows-msix`)<br>4. `cargo fmt --all -- --check`<br>5. `cargo test -p stremio-core-rs --target x86_64-pc-windows-msvc`<br>6. `cargo check --workspace --target x86_64-pc-windows-msvc`<br>7. `cargo build -p stremio-winui --target x86_64-pc-windows-msvc --release`<br>8. Bundle `libmpv-2.dll` from the latest `shinchiro/mpv-winbuild-cmake` `mpv-dev-x86_64` release<br>9. `./packaging/build-msix.ps1` (`makepri.exe` -> `makeappx.exe` -> `signtool.exe`)<br>10. Upload `stremio-rs-windows-x64-msix` (or publish GitHub Release on tags) |
+| **CI Steps** | 1. Checkout<br>2. Install Rust `1.100.0` (`x86_64-pc-windows-msvc`, `rustfmt`)<br>3. `Swatinem/rust-cache@v2` (`windows-msix`)<br>4. `cargo fmt --all -- --check`<br>5. `cargo test -p stremio-core-rs --target x86_64-pc-windows-msvc`<br>6. `cargo check --workspace --target x86_64-pc-windows-msvc`<br>7. `cargo build -p stremio-winui --target x86_64-pc-windows-msvc --release`<br>8. Bundle `libmpv-2.dll` from the latest `shinchiro/mpv-winbuild-cmake` `mpv-dev-x86_64` release<br>9. `./packaging/build-msix.ps1` (`makepri.exe` -> `makeappx.exe` -> `signtool.exe`)<br>10. Upload `stremio-rs-windows-x64-msix` (or publish GitHub Release on tags) |
 | **Optional Secrets** | `MSIX_PFX_BASE64`, `MSIX_PFX_PASSWORD`. If omitted, `build-msix.ps1` creates a temporary self-signed `CN=StremioRS` certificate and exports `StremioRS-Test-Certificate.cer`. |
 | **Agent Guide** | [`AGENTS.md`](AGENTS.md) documents all mandatory WinUI 3 / libmpv / Rust invariants. |
 
@@ -41,7 +41,7 @@ StremioRS/
 ├── LICENSE                                       # MIT License
 ├── README.md                                     # Project homepage
 ├── SECURITY.md                                   # Vulnerability reporting policy
-├── rust-toolchain.toml                           # Pins Rust 1.88.0 + rustfmt
+├── rust-toolchain.toml                           # Pins Rust 1.100.0 + rustfmt
 ├── .github/
 │   ├── dependabot.yml                            # Weekly Cargo & GitHub Actions updates
 │   ├── pull_request_template.md                  # PR verification checklist

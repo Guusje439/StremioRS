@@ -5,7 +5,7 @@ Thank you for your interest in contributing to **StremioRS**!
 ## Development Prerequisites
 
 - **OS**: Windows 11 (x64)
-- **Rust**: `1.88.0` (`x86_64-pc-windows-msvc` target + `rustfmt`, pinned in `rust-toolchain.toml`)
+- **Rust**: `1.100.0` (`x86_64-pc-windows-msvc` target + `rustfmt`, pinned in `rust-toolchain.toml`)
 - **Windows SDK**: Windows 10/11 SDK (provides `makepri.exe`, `makeappx.exe`, `signtool.exe`)
 - **Runtime**: [Windows App Runtime 1.8](https://learn.microsoft.com/en-us/windows/apps/windows-app-sdk/downloads)
 
