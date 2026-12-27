@@ -47,13 +47,24 @@
 
 ## Installation (Windows 11 x64)
 
-### Option 1: Prebuilt MSIX from GitHub Actions / Releases
-1. Install [Windows App Runtime 1.8](https://learn.microsoft.com/en-us/windows/apps/windows-app-sdk/downloads) if not already installed.
-2. Download the latest `StremioRS-*-x64.msix` (and `StremioRS-Test-Certificate.cer` for CI test builds) from [GitHub Actions](https://github.com/Guusje439/StremioRS/actions/workflows/windows-installer.yml) or [Releases](https://github.com/Guusje439/StremioRS/releases).
-3. For self-signed test builds, install `StremioRS-Test-Certificate.cer` into **Local Machine → Trusted Root Certification Authorities** (or **Trusted People**).
-4. Double-click the `.msix` package (or run `Add-AppxPackage .\StremioRS-0.1.0.0-x64.msix`).
+### Option 1: WinGet (Recommended once PR is merged)
+```powershell
+winget install Guusje439.StremioRS
+```
 
-### Option 2: Build from Source
+### Option 2: Windows Installer (`.exe`) or Portable `.zip` from GitHub Releases
+1. Open the [latest GitHub Release](https://github.com/Guusje439/StremioRS/releases/latest).
+2. Download `StremioRS-*-x64-setup.exe` (installer with Start Menu shortcut & `stremio://` link registration) or `StremioRS-*-x64-portable.zip`.
+3. Install [Windows App Runtime 1.8](https://learn.microsoft.com/en-us/windows/apps/windows-app-sdk/downloads) if not already installed (`winget install Microsoft.WindowsAppRuntime.1.8`).
+4. Run the installer (or extract the portable `.zip` and run `stremio-winui.exe`).
+
+### Option 3: MSIX Package (GitHub Actions / Releases)
+1. Download `StremioRS-*-x64.msix` (and `StremioRS-Test-Certificate.cer` for self-signed builds) from [GitHub Actions](https://github.com/Guusje439/StremioRS/actions/workflows/windows-installer.yml) or [Releases](https://github.com/Guusje439/StremioRS/releases).
+2. For self-signed builds, install `StremioRS-Test-Certificate.cer` into **Local Machine → Trusted Root Certification Authorities** (and **Trusted People**).
+3. Double-click the `.msix` package (or run `Add-AppxPackage .\StremioRS-1.0.0.0-x64.msix`).
+4. For Microsoft Store Partner Center submission, see [`packaging/MICROSOFT_STORE.md`](packaging/MICROSOFT_STORE.md).
+
+### Option 4: Build from Source
 
 Requirements: **Windows 11 (x64)**, **Rust `1.88.0`** (`x86_64-pc-windows-msvc`), **Windows 10/11 SDK**, and **Windows App Runtime 1.8**.
 

@@ -4,12 +4,20 @@ All notable changes to **StremioRS** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.0.0] - 2026-12-27
 
 ### Added
+- **Floating frosted glass fullscreen overlay controls** (`overlay.rs`): rounded Windows 11 smoked-glass capsule with media title, accent seek bar with click/drag seeking, timestamps, `-10s` / Play-Pause / `+30s` / Mute / Exit-Fullscreen glyph buttons with hover feedback, plus a center play/pause flash. Fades in on input, stays up while paused, fades out after 3 s of idle playback.
+- **Official Stremio parity upgrades**:
+  - `Continue Watching` now filters strictly to in-progress, unwatched items and displays `S{s} E{e}` badges on series.
+  - `Detail`: director and top cast credits, human-readable `Streams • S{s} E{e}` header, `124×70` rounded episode thumbnails with `YYYY-MM-DD` release dates, uniform `6px` action buttons, and automatic resume of the saved episode for series.
+  - `Calendar`: `44×66` rounded series poster thumbnails and short `YYYY-MM-DD` dates.
+  - `Addons`: `40×40` rounded addon logos, clean `Uninstall` spacing, automatic Board catalog reload after uninstalling, and one-click `+ Install OpenSubtitles v3` helper.
+  - `Search`: automatically clears search text when navigating away and hides `"See All >"` on search rows.
+  - `Player`: **Playback Speed** selector (`0.5×`–`2.0×`), **Next Episode** button for series, contextual `"Series — S{s} E{e}"` title across title bar/deck/overlay, live state initialization on page rebuild/fullscreen toggle, and `1×1` focus anchor for `Space`/`Escape` shortcuts.
+- **Distribution & packaging**: Inno Setup dual-scope Windows installer (`StremioRS-1.0.0-x64-setup.exe`), portable `.zip`, unsigned Microsoft Store `.msix` build mode (`build-msix.ps1 -Unsigned`), Microsoft Store submission guide (`packaging/MICROSOFT_STORE.md`), and WinGet manifest packaging (`Guusje439.StremioRS`).
 - **libmpv playback engine** (`mpv.rs`, `player.rs`): bundled `libmpv-2.dll` loaded dynamically next to the exe, `vo=gpu-next` + `gpu-api=d3d11` with `hwdec=auto` hardware decoding (verified `d3d11va` on NVIDIA GPUs) and `ao=wasapi` audio. Bundled ffmpeg decodes HEVC, AV1, Dolby TrueHD/Atmos, DTS, AAC, Opus, and FLAC **without any MS Store codec extensions**.
-- **Translucent fullscreen overlay controls** (`overlay.rs`): Windows Media Player–style layered control bar (smoked-glass gradient, accent seek bar with click/drag seeking, timestamps, `-10s` / Play-Pause / `+30s` / Mute / Exit-Fullscreen glyph buttons with hover feedback) plus a center play/pause flash. Fades in on input, stays up while paused, fades out after 3 s of idle playback.
-- **System theme adaptation** (`theme.rs`): `System` / `Light` / `Dark` theme preference (Settings → Interface), live accent color, `UISettings` color-change handling, and Mica/DWM theme sync.
+- **System theme adaptation** (`theme.rs`): `System` / `Light` / `Dark` theme preference (Settings → Interface), live accent color, `UISettings` color-change handling, Mica/DWM theme sync, and matching Light/Dark title bar caption button (`-`, `□`, `×`) colors via `IReference<Color>`.
 - **Audio & subtitle track pickers**: native WinUI 3 `MenuFlyout` selectors for audio language and subtitle tracks, Stremio subtitle addon support, and external subtitle loading; subtitles render natively inside libmpv via libass.
 - Custom **StremioRS** Fluent logo (`AppIcon.png`, multi-size `AppIcon.ico`, `scale-200`, and `targetsize-*_altform-unplated` MSIX taskbar assets) indexed into `resources.pri` via `makepri.exe`.
 - Full WinUI 3 accessibility (`AutomationProperties::SetName`), hover tooltips (`ToolTipService::SetToolTip`), and keyboard accelerators (`Space`, `Left`, `Right`, `M`, `F`, `Escape`, `Alt+Left`).
@@ -19,8 +27,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 - Replaced the Windows Media Foundation + DirectX 12 player with **libmpv**: WMF could not decode the target streams (Dolby TrueHD audio, 10-bit HDR HEVC) and its frame-server mode broke audio rendering entirely.
-- Windows 11 Media Player–inspired player page: single title bar (player top bar becomes the drag region), borderless transport controls, and a pure `#000000` cinema stage.
-- Fullscreen now uses the `AppWindow` FullScreen presenter with paired `ExtendsContentIntoTitleBar` toggling; in fullscreen the XAML chrome rows stay collapsed so video is full-bleed and the translucent overlay provides all controls.
+- Unified single `48px` Windows 11 title bar across all windowed views (including Player) so the Back button stays aligned and never duplicates; player deck uses a borderless `98px` Windows 11 Media Player layout over a pure `#000000` mathematically centered cinema stage.
+- Fullscreen now uses the `AppWindow` FullScreen presenter with paired `ExtendsContentIntoTitleBar` toggling, `DWMWCP_DONOTROUND`, and `DWMWA_COLOR_NONE` borderless chrome so video is full-bleed with sharp 90° corners.
 - Bound `Window::SetTitleBar` directly to the top bar container so `Search or paste link` and title bar buttons stay clickable while empty areas drag and snap cleanly.
 - Replaced outlined controls and concentric borders with borderless Windows 11 Fluent buttons, poster cards, and rail accents.
 - Removed the top-bar Fullscreen button so Fullscreen stays exclusively in the video player.
@@ -28,7 +36,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - CI (`windows-installer.yml`, `release.yml`) now downloads and bundles `libmpv-2.dll` from the latest `shinchiro/mpv-winbuild-cmake` `mpv-dev-x86_64` release; `build-msix.ps1` includes it in the MSIX when present.
 
 ### Fixed
-- Fullscreen video surface kept stale windowed bounds (black borders on all sides) because the mpv host HWND was only re-synced on XAML `SizeChanged`; added a 250 ms tick safety-net re-sync plus direct client-area pinning in fullscreen.
+- Fullscreen overlay windows failed to render because DirectWrite `CreateTextFormat` received a null `localeName`; switched to `""` (user default locale), guaranteed `rt.EndDraw()`, and passed explicit `SIZE` to `UpdateLayeredWindow`.
+- Fullscreen player corners remained rounded due to forced `DWMWCP_ROUND`; switched to `DWMWCP_DONOTROUND` + `DWMWA_COLOR_NONE` in fullscreen and `DWMWCP_DEFAULT` in windowed mode.
+- Light mode caption buttons (`-`, `□`, `×`) and title label lacked contrast on light Mica.
+- Fullscreen video surface kept stale windowed bounds (black borders on all sides) because the mpv host HWND was only re-synced on XAML `SizeChanged`; added a 200 ms tick safety-net re-sync plus direct client-area pinning in fullscreen.
 - Custom title bar survived the FullScreen presenter as a frame-colored strip across the top; `ExtendsContentIntoTitleBar` is now disabled on fullscreen entry and restored on exit.
 - Startup race condition where early concurrent `Bootstrap` updates could be missed before `store.subscribe(...)`.
 - `combase.dll` (`0xC0000005`) shutdown crash by explicitly releasing thread-local WinUI/WinRT COM handles (including overlay Direct2D/WIC resources) before `Application::Start` / `MddBootstrapShutdown` teardown.

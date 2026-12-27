@@ -7,7 +7,12 @@ param(
     [string]$Version = "",
     [string]$PfxPath = "",
     [string]$PfxPassword = "",
-    [string]$SdkRoot = ""
+    [string]$SdkRoot = "",
+    [switch]$Unsigned,
+    [string]$PackageName = "",
+    [string]$Publisher = "",
+    [string]$PublisherDisplayName = "",
+    [string]$OutputFileName = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -53,6 +58,16 @@ Copy-Item (Join-Path $PSScriptRoot "assets\*") $assets -Recurse
 
 $manifestDocument = [xml](Get-Content (Join-Path $PSScriptRoot "AppxManifest.xml") -Raw)
 $manifestDocument.Package.Identity.Version = $Version
+if (-not [string]::IsNullOrWhiteSpace($PackageName)) {
+    $manifestDocument.Package.Identity.Name = $PackageName
+}
+if (-not [string]::IsNullOrWhiteSpace($Publisher)) {
+    $manifestDocument.Package.Identity.Publisher = $Publisher
+}
+if (-not [string]::IsNullOrWhiteSpace($PublisherDisplayName)) {
+    $manifestDocument.Package.Properties.PublisherDisplayName = $PublisherDisplayName
+}
+$effectivePackageName = $manifestDocument.Package.Identity.Name
 $manifest = $manifestDocument.OuterXml
 $manifestPath = Join-Path $staging "AppxManifest.xml"
 [System.IO.File]::WriteAllText($manifestPath, $manifest, [System.Text.UTF8Encoding]::new($false))
@@ -89,20 +104,31 @@ if (Test-Path $makePri) {
     if ($LASTEXITCODE -ne 0) {
         throw "makepri createconfig failed with exit code $LASTEXITCODE"
     }
-    & $makePri new /pr $staging /cf $priConfig /mn $manifestPath /of (Join-Path $staging "resources.pri") /in "Guusje439.StremioRS" /o
+    & $makePri new /pr $staging /cf $priConfig /mn $manifestPath /of (Join-Path $staging "resources.pri") /in $effectivePackageName /o
     if ($LASTEXITCODE -ne 0) {
         throw "makepri new failed with exit code $LASTEXITCODE"
     }
     Remove-Item -Force $priConfig -ErrorAction SilentlyContinue
 }
 
-$msix = Join-Path $OutputDirectory ("StremioRS-{0}-x64.msix" -f $Version)
+$msixName = if (-not [string]::IsNullOrWhiteSpace($OutputFileName)) {
+    $OutputFileName
+} else {
+    "StremioRS-{0}-x64.msix" -f $Version
+}
+$msix = Join-Path $OutputDirectory $msixName
 if (Test-Path $msix) {
     Remove-Item -Force $msix
 }
 & $makeAppx pack /d $staging /p $msix
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path $msix)) {
     throw "makeappx failed with exit code $LASTEXITCODE"
+}
+
+if ($Unsigned) {
+    Write-Host "Built unsigned MSIX package for Microsoft Store submission: $msix"
+    Write-Output $msix
+    return
 }
 
 $temporaryPfx = $null
