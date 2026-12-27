@@ -34,10 +34,14 @@ use windows_app::Microsoft::UI::Xaml::{
     IWindowNative, Window, WindowActivatedEventArgs, WindowActivationState,
 };
 
+const DWMWA_BORDER_COLOR: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(34);
 const DWMWA_SYSTEMBACKDROP_TYPE: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(38);
 const DWMSBT_MAINWINDOW: i32 = 2; // Mica
 const DWMSBT_TABBEDWINDOW: i32 = 4; // Mica Alt
-const DWMWCP_ROUND: i32 = 2;
+const DWMWCP_DEFAULT: i32 = 0;
+const DWMWCP_DONOTROUND: i32 = 1;
+const DWMWA_COLOR_NONE: u32 = 0xFFFFFFFE;
+const DWMWA_COLOR_DEFAULT: u32 = 0xFFFFFFFF;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum MicaStyle {
@@ -296,12 +300,14 @@ pub fn toggle_fullscreen(app_window: &AppWindow) -> bool {
             let _ = title_bar.SetExtendsContentIntoTitleBar(false);
         }
         let _ = app_window.SetPresenterByKind(AppWindowPresenterKind::FullScreen);
+        set_fullscreen_chrome(app_window, true);
         true
     }
 }
 
 fn exit_fullscreen_inner(app_window: &AppWindow) {
     let _ = app_window.SetPresenterByKind(AppWindowPresenterKind::Default);
+    set_fullscreen_chrome(app_window, false);
     // Re-enable custom title bar content extension for windowed mode; the page
     // re-render re-applies the XAML drag region via Window::SetTitleBar.
     if let Ok(title_bar) = app_window.TitleBar() {
@@ -391,6 +397,42 @@ fn backdrop_theme() -> SystemBackdropTheme {
     }
 }
 
+/// Removes rounded corners and window border outline in fullscreen, and restores
+/// Windows 11 default rounding and border color in windowed mode.
+pub fn set_fullscreen_chrome(app_window: &AppWindow, fullscreen: bool) {
+    let Ok(window_id) = app_window.Id() else {
+        return;
+    };
+    let hwnd = HWND(window_id.Value as isize);
+    if hwnd.0 == 0 {
+        return;
+    }
+    let corner_pref = if fullscreen {
+        DWMWCP_DONOTROUND
+    } else {
+        DWMWCP_DEFAULT
+    };
+    let border_color = if fullscreen {
+        DWMWA_COLOR_NONE
+    } else {
+        DWMWA_COLOR_DEFAULT
+    };
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&corner_pref as *const i32).cast::<c_void>(),
+            size_of::<i32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&border_color as *const u32).cast::<c_void>(),
+            size_of::<u32>() as u32,
+        );
+    }
+}
+
 fn apply_dark_dwm_chrome(hwnd: HWND) {
     unsafe {
         let dark = BOOL(if crate::theme::is_light() { 0 } else { 1 });
@@ -399,14 +441,6 @@ fn apply_dark_dwm_chrome(hwnd: HWND) {
             DWMWA_USE_IMMERSIVE_DARK_MODE,
             (&dark as *const BOOL).cast::<c_void>(),
             size_of::<BOOL>() as u32,
-        );
-
-        let round = DWMWCP_ROUND;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            (&round as *const i32).cast::<c_void>(),
-            size_of::<i32>() as u32,
         );
     }
 }

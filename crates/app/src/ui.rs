@@ -1,6 +1,6 @@
 use crate::mica::{
     apply_titlebar_colors, configure_app_window, current_window_size, exit_fullscreen_if_active,
-    open_uri, toggle_fullscreen, window_hwnd, BackdropController, MicaStyle,
+    open_uri, set_fullscreen_chrome, toggle_fullscreen, window_hwnd, BackdropController, MicaStyle,
 };
 use crate::overlay;
 use crate::player;
@@ -391,6 +391,7 @@ impl IApplicationOverrides_Impl for App {
                                         k == windows_app::Microsoft::UI::Windowing::AppWindowPresenterKind::FullScreen
                                     })
                                     .unwrap_or(false);
+                        set_fullscreen_chrome(&sender, is_fs);
                         IS_FULLSCREEN.store(is_fs, Ordering::SeqCst);
                         let _ = dq_fs.TryEnqueue(&DispatcherQueueHandler::new(move || {
                             force_rerender_current_page();
@@ -3059,6 +3060,11 @@ fn build_player_page(
         Ok(())
     });
     let _ = focus_anchor.Loaded(&focus_loaded_handler);
+    let focus_click_handler = mux::RoutedEventHandler::new(move |_s, _a| {
+        player::toggle_play_pause();
+        Ok(())
+    });
+    let _ = focus_anchor.Click(&focus_click_handler);
     video_stage.Children()?.Append(&focus_anchor)?;
 
     // Sync the libmpv host HWND to the stage's absolute position within the window.
