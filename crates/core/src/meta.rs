@@ -47,6 +47,10 @@ pub struct MetaDetail {
     #[serde(default)]
     pub genres: Vec<String>,
     #[serde(default)]
+    pub director: Vec<String>,
+    #[serde(default)]
+    pub cast: Vec<String>,
+    #[serde(default)]
     pub trailers: Vec<Trailer>,
     #[serde(default)]
     pub videos: Vec<Video>,
@@ -102,6 +106,78 @@ pub struct Stream {
     pub behavior_hints: Option<StreamBehaviorHints>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Subtitle {
+    #[serde(default)]
+    pub id: String,
+    pub url: String,
+    #[serde(default)]
+    pub lang: String,
+    #[serde(default)]
+    pub addon_name: Option<String>,
+}
+
+impl Subtitle {
+    pub fn display_label(&self) -> String {
+        let lang_name = display_language_name(&self.lang);
+        match self.addon_name.as_deref() {
+            Some(addon) if !addon.trim().is_empty() => format!("{lang_name} ({addon})"),
+            _ => lang_name,
+        }
+    }
+}
+
+/// Converts ISO-639-1 / ISO-639-2 / ISO-639-3 subtitle or audio codes into readable Windows 11 names.
+pub fn display_language_name(code: &str) -> String {
+    let norm = code.trim().to_ascii_lowercase();
+    let base = norm.split(['-', '_']).next().unwrap_or(norm.as_str());
+    match base {
+        "" | "und" => "Unknown".to_string(),
+        "en" | "eng" => "English".to_string(),
+        "nl" | "nld" | "dut" => "Dutch".to_string(),
+        "es" | "spa" => "Spanish".to_string(),
+        "fr" | "fra" | "fre" => "French".to_string(),
+        "de" | "deu" | "ger" => "German".to_string(),
+        "it" | "ita" => "Italian".to_string(),
+        "pt" | "por" => "Portuguese".to_string(),
+        "pob" | "pt-br" => "Portuguese (Brazil)".to_string(),
+        "ru" | "rus" => "Russian".to_string(),
+        "uk" | "ukr" => "Ukrainian".to_string(),
+        "pl" | "pol" => "Polish".to_string(),
+        "tr" | "tur" => "Turkish".to_string(),
+        "ar" | "ara" => "Arabic".to_string(),
+        "ja" | "jpn" => "Japanese".to_string(),
+        "ko" | "kor" => "Korean".to_string(),
+        "zh" | "zho" | "chi" => "Chinese".to_string(),
+        "hi" | "hin" => "Hindi".to_string(),
+        "sv" | "swe" => "Swedish".to_string(),
+        "no" | "nor" | "nob" => "Norwegian".to_string(),
+        "da" | "dan" => "Danish".to_string(),
+        "fi" | "fin" => "Finnish".to_string(),
+        "cs" | "ces" | "cze" => "Czech".to_string(),
+        "el" | "ell" | "gre" => "Greek".to_string(),
+        "he" | "heb" => "Hebrew".to_string(),
+        "hu" | "hun" => "Hungarian".to_string(),
+        "ro" | "ron" | "rum" => "Romanian".to_string(),
+        "bg" | "bul" => "Bulgarian".to_string(),
+        "hr" | "hrv" => "Croatian".to_string(),
+        "sr" | "srp" => "Serbian".to_string(),
+        "sk" | "slk" | "slo" => "Slovak".to_string(),
+        "sl" | "slv" => "Slovenian".to_string(),
+        "id" | "ind" => "Indonesian".to_string(),
+        "vi" | "vie" => "Vietnamese".to_string(),
+        "th" | "tha" => "Thai".to_string(),
+        other => {
+            let mut chars = other.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => "Unknown".to_string(),
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct StreamBehaviorHints {
@@ -135,6 +211,29 @@ impl MetaDetail {
             .collect();
         episodes.sort_by_key(|video| video.episode.unwrap_or(i32::MAX));
         episodes
+    }
+
+    pub fn find_video(&self, video_id: &str) -> Option<&Video> {
+        self.videos.iter().find(|video| video.id == video_id)
+    }
+
+    /// Returns the next episode following `current_video_id` in season/episode order,
+    /// rolling across regular seasons without jumping from regular seasons into Specials (0).
+    pub fn next_episode(&self, current_video_id: &str) -> Option<&Video> {
+        let current = self.find_video(current_video_id)?;
+        let current_season = current.season?;
+        let seasons = self.seasons();
+        let season_idx = seasons.iter().position(|&s| s == current_season)?;
+        let season_eps = self.episodes_for_season(current_season);
+        let ep_idx = season_eps.iter().position(|v| v.id == current_video_id)?;
+        if let Some(next) = season_eps.get(ep_idx + 1) {
+            return Some(*next);
+        }
+        let next_season = *seasons.get(season_idx + 1)?;
+        if current_season != 0 && next_season == 0 {
+            return None;
+        }
+        self.episodes_for_season(next_season).into_iter().next()
     }
 }
 
@@ -197,7 +296,7 @@ impl Stream {
         None
     }
 
-    /// Returns a direct HTTP(S) media URL suitable for embedded Windows Media Foundation playback,
+    /// Returns a direct HTTP(S) media URL suitable for embedded libmpv playback,
     /// including routing `infoHash` torrent streams through a local Stremio streaming server when configured.
     pub fn embedded_playback_url(&self, streaming_server_url: Option<&str>) -> Option<String> {
         if let Some(url) = &self.url {
@@ -253,6 +352,8 @@ mod tests {
             imdb_rating: None,
             runtime: None,
             genres: vec![],
+            director: vec![],
+            cast: vec![],
             trailers: vec![],
             videos: vec![
                 Video {
@@ -299,6 +400,16 @@ mod tests {
         assert_eq!(s1.len(), 2);
         assert_eq!(s1[0].id, "tt:1:1");
         assert_eq!(s1[1].id, "tt:1:2");
+        assert_eq!(meta.find_video("tt:1:2").and_then(|v| v.episode), Some(2));
+        assert_eq!(
+            meta.next_episode("tt:1:1").map(|v| v.id.as_str()),
+            Some("tt:1:2")
+        );
+        assert_eq!(
+            meta.next_episode("tt:1:2").map(|v| v.id.as_str()),
+            Some("tt:2:1")
+        );
+        assert_eq!(meta.next_episode("tt:2:1"), None);
     }
 
     #[test]
@@ -372,5 +483,14 @@ mod tests {
             Some("https://addon.example.com/manifest.json")
         );
         assert_eq!(parse_stremio_protocol_uri("https://example.com"), None);
+    }
+
+    #[test]
+    fn language_codes_format_to_readable_names() {
+        assert_eq!(display_language_name("eng"), "English");
+        assert_eq!(display_language_name("nld"), "Dutch");
+        assert_eq!(display_language_name("dut"), "Dutch");
+        assert_eq!(display_language_name("fr-FR"), "French");
+        assert_eq!(display_language_name("und"), "Unknown");
     }
 }
