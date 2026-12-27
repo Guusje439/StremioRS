@@ -71,14 +71,11 @@ jobs:
           Copy-Item -Force $dll.FullName (Join-Path $destDir 'libmpv-2.dll')
           Write-Host "Bundled $($dll.Name) ($($dll.Length) bytes) from $($asset.name)"
 
-      - name: Package installers (Inno Setup, Portable ZIP, Signed & Store Unsigned MSIX)
+      - name: Package installers (Inno Setup, Portable ZIP, Signed MSIX)
         shell: pwsh
         env:
           MSIX_PFX_BASE64: ${{ secrets.MSIX_PFX_BASE64 }}
           MSIX_PFX_PASSWORD: ${{ secrets.MSIX_PFX_PASSWORD }}
-          MSSTORE_IDENTITY_NAME: ${{ secrets.MSSTORE_IDENTITY_NAME }}
-          MSSTORE_PUBLISHER: ${{ secrets.MSSTORE_PUBLISHER }}
-          MSSTORE_PUBLISHER_DISPLAY_NAME: ${{ secrets.MSSTORE_PUBLISHER_DISPLAY_NAME }}
         run: |
           $tag = if ("${{ inputs.tag }}") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
           $cleanVer = ($tag -replace '^v', '')
@@ -86,7 +83,7 @@ jobs:
           $releaseDir = (Resolve-Path 'target/x86_64-pc-windows-msvc/release').Path
           New-Item -ItemType Directory -Force -Path 'artifacts' | Out-Null
 
-          # 1. Inno Setup installer (for direct downloads and WinGet)
+          # 1. Inno Setup installer
           $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1
           if (-not $iscc) {
             $defaultIscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
@@ -148,29 +145,7 @@ jobs:
             }
           }
 
-          # 4. Unsigned MSIX ready for Microsoft Store Partner Center upload
-          $storeVer = if ($msixVer) { $msixVer } else { '1.0.0.0' }
-          $storeParams = @{
-            TargetTriple = 'x86_64-pc-windows-msvc'
-            OutputDirectory = 'artifacts'
-            Unsigned = $true
-            OutputFileName = "StremioRS-$storeVer-x64-store-unsigned.msix"
-          }
-          if ($msixVer) {
-            $storeParams.Version = $msixVer
-          }
-          if ($env:MSSTORE_IDENTITY_NAME) {
-            $storeParams.PackageName = $env:MSSTORE_IDENTITY_NAME
-          }
-          if ($env:MSSTORE_PUBLISHER) {
-            $storeParams.Publisher = $env:MSSTORE_PUBLISHER
-          }
-          if ($env:MSSTORE_PUBLISHER_DISPLAY_NAME) {
-            $storeParams.PublisherDisplayName = $env:MSSTORE_PUBLISHER_DISPLAY_NAME
-          }
-          & ./packaging/build-msix.ps1 @storeParams
-
-          # 5. SHA-256 checksums for all release artifacts
+          # 4. SHA-256 checksums for all release artifacts
           Get-ChildItem -Path 'artifacts' -File |
             Where-Object { $_.Extension -in @('.exe', '.zip', '.msix', '.cer') } |
             Sort-Object Name |

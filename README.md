@@ -1,7 +1,7 @@
 <div align="center">
   <img src="packaging/assets/AppIcon.png" alt="StremioRS Logo" width="112" height="112" />
   <h1>StremioRS</h1>
-  <p><strong>A native Windows 11 Stremio client built with Rust, WinUI 3, Windows 11 Mica, and libmpv.</strong></p>
+  <p><strong>A native Windows 11 Stremio client built with Rust, WinUI 3, Windows 11 Acrylic & Mica, and libmpv.</strong></p>
 
   <p>
     <a href="https://github.com/Guusje439/StremioRS/actions/workflows/windows-installer.yml">
@@ -19,11 +19,11 @@
 
 ## Highlights
 
-- **Windows 11 Native UI & Mica**: Built directly on **WinUI 3** (`Windows App SDK 1.8`) with live-switchable **Mica** & **Mica Alt**, extended tall title bar, `Segoe UI Variable` typography, Per-Monitor V2 DPI awareness, borderless Fluent surfaces, and unplated high-DPI taskbar icons (`resources.pri`).
+- **Windows 11 Native UI, Acrylic & Mica**: Built directly on **WinUI 3** (`Windows App SDK 1.8`) with live-switchable **Acrylic**, **Mica**, & **Mica Alt**, extended tall title bar, `Segoe UI Variable` typography, Per-Monitor V2 DPI awareness, frosted Acrylic surfaces, and unplated high-DPI taskbar icons (`resources.pri`).
 - **Familiar Stremio Layout**: Slim left icon rail (**Board**, **Discover**, **Library**, **Calendar**, **Addons**, **Settings**), centered `"Search or paste link"` bar (also installs `stremio://` & `manifest.json` addon links), Continue Watching cards, Discover 2-column grid + Meta Preview Sidebar, and 2-column Detail + Streams view.
 - **Windows 11 Media Player–Inspired Cinema Player**:
-  - Hardware-accelerated embedded playback powered by **libmpv** (`vo=gpu-next`, D3D11, `hwdec=auto`) with WASAPI audio — bundled ffmpeg decodes HEVC, AV1, Dolby TrueHD/Atmos, DTS, AAC, Opus, and FLAC with **no MS Store codec extensions required**.
-  - Fullscreen translucent overlay controls (Windows Media Player style): smoked-glass control bar with accent seek bar, `-10s` / Play-Pause / `+30s`, Mute, Exit Fullscreen, auto fade-in/out, plus a center play/pause flash. Windowed mode keeps the docked transport deck with live seek slider, timestamps, Now Playing artwork, volume, and external player launch.
+  - Hardware-accelerated embedded playback powered by **libmpv** (`vo=gpu-next`, D3D11, `hwdec=auto`) with WASAPI audio — bundled ffmpeg decodes HEVC, AV1, Dolby TrueHD/Atmos, DTS, AAC, Opus, and FLAC with **no external codec packs required**.
+  - Fullscreen live Acrylic overlay controls (Windows Media Player style): smoked-glass control bar with title, accent seek bar, timestamps, `-10s` / Play-Pause / `+30s`, conditional Next Episode, Mute, interactive volume slider, Speed, Audio tracks, Subtitles (including online addon subtitles), conditional External player launch, and Exit Fullscreen — plus floating Acrylic popup menus and a center play/pause flash. Windowed mode keeps the docked Acrylic transport deck with live seek slider, timestamps, Now Playing artwork, volume, speed, tracks, and external player launch.
   - Native subtitle rendering (libass) with audio-language and subtitle track pickers, Stremio subtitle addon support, and double-click fullscreen.
 - **High-Efficiency Rust Engine**:
   - Concurrent `tokio::task::JoinSet` catalog, search, and stream fetching with HTTP connection pooling and in-memory TTL caching.
@@ -41,30 +41,24 @@
 | Player | `Left` / `Right` | Seek `-10s` / `+30s` |
 | Player | `M` | Mute / Unmute |
 | Player | `F` or Double-click video | Toggle Fullscreen |
-| Player | `Esc` | Exit Fullscreen, or close Player |
+| Player | `Esc` | Close open fullscreen menu, exit Fullscreen, or close Player |
 
 ---
 
 ## Installation (Windows 11 x64)
 
-### Option 1: WinGet (Recommended once PR is merged)
-```powershell
-winget install Guusje439.StremioRS
-```
-
-### Option 2: Windows Installer (`.exe`) or Portable `.zip` from GitHub Releases
+### Option 1: Windows Installer (`.exe`) or Portable `.zip` from GitHub Releases
 1. Open the [latest GitHub Release](https://github.com/Guusje439/StremioRS/releases/latest).
 2. Download `StremioRS-*-x64-setup.exe` (installer with Start Menu shortcut & `stremio://` link registration) or `StremioRS-*-x64-portable.zip`.
-3. Install [Windows App Runtime 1.8](https://learn.microsoft.com/en-us/windows/apps/windows-app-sdk/downloads) if not already installed (`winget install Microsoft.WindowsAppRuntime.1.8`).
+3. Install [Windows App Runtime 1.8](https://learn.microsoft.com/en-us/windows/apps/windows-app-sdk/downloads) if not already installed.
 4. Run the installer (or extract the portable `.zip` and run `stremio-winui.exe`).
 
-### Option 3: MSIX Package (GitHub Actions / Releases)
+### Option 2: MSIX Package (GitHub Actions / Releases)
 1. Download `StremioRS-*-x64.msix` (and `StremioRS-Test-Certificate.cer` for self-signed builds) from [GitHub Actions](https://github.com/Guusje439/StremioRS/actions/workflows/windows-installer.yml) or [Releases](https://github.com/Guusje439/StremioRS/releases).
 2. For self-signed builds, install `StremioRS-Test-Certificate.cer` into **Local Machine → Trusted Root Certification Authorities** (and **Trusted People**).
 3. Double-click the `.msix` package (or run `Add-AppxPackage .\StremioRS-1.0.0.0-x64.msix`).
-4. For Microsoft Store Partner Center submission, see [`packaging/MICROSOFT_STORE.md`](packaging/MICROSOFT_STORE.md).
 
-### Option 4: Build from Source
+### Option 3: Build from Source
 
 Requirements: **Windows 11 (x64)**, **Rust `1.88.0`** (`x86_64-pc-windows-msvc`), **Windows 10/11 SDK**, and **Windows App Runtime 1.8**.
 

@@ -126,7 +126,7 @@ if ($LASTEXITCODE -ne 0 -or -not (Test-Path $msix)) {
 }
 
 if ($Unsigned) {
-    Write-Host "Built unsigned MSIX package for Microsoft Store submission: $msix"
+    Write-Host "Built unsigned MSIX package: $msix"
     Write-Output $msix
     return
 }
