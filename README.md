@@ -11,7 +11,7 @@
       <img src="https://img.shields.io/badge/license-MIT-7b5bf5.svg" alt="MIT License" />
     </a>
     <img src="https://img.shields.io/badge/platform-Windows%2011%20x64-0078d4.svg" alt="Windows 11 x64" />
-    <img src="https://img.shields.io/badge/rust-1.88.0-dea584.svg" alt="Rust 1.88.0" />
+    <img src="https://img.shields.io/badge/rust-1.100.0-dea584.svg" alt="Rust 1.100.0" />
   </p>
 </div>
 
@@ -60,7 +60,7 @@
 
 ### Option 3: Build from Source
 
-Requirements: **Windows 11 (x64)**, **Rust `1.88.0`** (`x86_64-pc-windows-msvc`), **Windows 10/11 SDK**, and **Windows App Runtime 1.8**.
+Requirements: **Windows 11 (x64)**, **Rust `1.100.0`** (`x86_64-pc-windows-msvc`), **Windows 10/11 SDK**, and **Windows App Runtime 1.8**.
 
 ```powershell
 cargo fmt --all -- --check

@@ -1,6 +1,6 @@
 # AGENTS.md — StremioRS Agent & Contributor Engineering Guide
 
-This repository (**StremioRS**) is a native **Windows 11** Stremio client written in **Rust** (`1.88.0`), built with **WinUI 3** (`Windows App SDK 1.8`), **Windows 11 Acrylic & Mica / Mica Alt**, a **libmpv** playback engine (hardware-accelerated D3D11 video + WASAPI audio), and an asynchronous **Tokio / Reqwest** core.
+This repository (**StremioRS**) is a native **Windows 11** Stremio client written in **Rust** (`1.100.0`), built with **WinUI 3** (`Windows App SDK 1.8`), **Windows 11 Acrylic & Mica / Mica Alt**, a **libmpv** playback engine (hardware-accelerated D3D11 video + WASAPI audio), and an asynchronous **Tokio / Reqwest** core.
 
 Read this guide before making any edits so changes compile cleanly on the first CI run and adhere to Windows 11 / WinUI 3 invariants.
 
@@ -29,7 +29,7 @@ Read this guide before making any edits so changes compile cleanly on the first 
 
 ## 2. Build, Format, Test & Packaging Commands
 
-Rust `1.88.0` is pinned in `rust-toolchain.toml` (with `rustfmt`). CI enforces **strict formatting** and zero compilation errors on `x86_64-pc-windows-msvc`.
+Rust `1.100.0` is pinned in `rust-toolchain.toml` (with `rustfmt`). CI enforces **strict formatting** and zero compilation errors on `x86_64-pc-windows-msvc`.
 
 ```powershell
 # 1. Formatting check (mandatory — enforced by CI)
