@@ -58,7 +58,7 @@ use windows::Win32::Graphics::Imaging::{
     WICBitmapCacheOnDemand, WICBitmapLockRead,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
@@ -72,8 +72,31 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const DWMWA_SYSTEMBACKDROP_TYPE: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(38);
-const DWMSBT_TRANSIENTWINDOW: i32 = 3; // Windows 11 Acrylic
+const DWMSBT_TRANSIENTWINDOW: i32 = 3; // Fallback if SetWindowCompositionAttribute unavailable
 const DWMWCP_ROUND: i32 = 2;
+const WCA_ACCENT_POLICY: i32 = 19;
+const ACCENT_ENABLE_ACRYLICBLURBEHIND: i32 = 4;
+const ACCENT_FLAG_DRAW_ALL_BORDERS: i32 = 2;
+const ACRYLIC_BAR_GRADIENT: u32 = 0xAA_18_12_10; // ABGR: ~67% smoked dark #101218
+const ACRYLIC_MENU_GRADIENT: u32 = 0xBA_18_12_10; // ABGR: ~73% smoked dark #101218
+
+#[repr(C)]
+struct AccentPolicy {
+    accent_state: i32,
+    accent_flags: i32,
+    gradient_color: u32,
+    animation_id: i32,
+}
+
+#[repr(C)]
+struct WindowCompositionAttribData {
+    attribute: i32,
+    data: *mut c_void,
+    size_of_data: usize,
+}
+
+type SetWindowCompositionAttributeFn =
+    unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> BOOL;
 
 const BAR_CLASS: &str = "StremioRsOverlayBar";
 const MENU_CLASS: &str = "StremioRsOverlayMenu";
@@ -340,13 +363,13 @@ impl Surface {
         true
     }
 
-    /// Presents a DWM Acrylic popup surface via `WM_PAINT` + `BitBlt(SRCCOPY)`.
+    /// Marks a DWM Acrylic popup surface dirty for `WM_PAINT` + `BitBlt(SRCCOPY)`.
+    /// Call `flush_paint(hwnd)` strictly after releasing any `STATE` borrow.
     unsafe fn present_paint(&self) {
         if !self.copy_wic_to_dib() {
             return;
         }
         let _ = InvalidateRect(self.hwnd, std::ptr::null(), BOOL(0));
-        let _ = UpdateWindow(self.hwnd);
     }
 
     /// Presents a layered per-pixel-alpha surface via `UpdateLayeredWindow`.
@@ -777,10 +800,7 @@ unsafe fn draw_bar_contents(
     rt: &ID2D1RenderTarget,
     factories: &Factories,
 ) -> Result<()> {
-    // Subtle dark smoked tint over DWM Acrylic blur for crisp contrast on bright scenes.
-    let tint = solid(rt, &color(0.05, 0.05, 0.09, 0.30))?.cast::<ID2D1Brush>()?;
-    rt.FillRectangle(&rect(0.0, 0.0, w, h), &tint);
-
+    let _ = (w, h);
     // Seek bar track, accent fill, hover/drag thumb knob.
     let fraction = if st.dragging_seek {
         st.drag_fraction
@@ -1038,9 +1058,6 @@ unsafe fn draw_menu_contents(
     rt: &ID2D1RenderTarget,
     factories: &Factories,
 ) -> Result<()> {
-    let tint = solid(rt, &color(0.06, 0.06, 0.10, 0.38))?.cast::<ID2D1Brush>()?;
-    rt.FillRectangle(&rect(0.0, 0.0, w, h), &tint);
-
     let clip_rect = rect(
         0.0,
         MENU_PAD_Y_DIPS * s,
@@ -1216,26 +1233,46 @@ unsafe fn draw_flash(
     end_result
 }
 
-fn present_bar(st: &OverlayState) {
-    let (Some(surface), Some(factories)) = (st.bar.as_ref(), st.factories.as_ref()) else {
-        return;
-    };
-    unsafe {
-        match draw_bar(st, surface, factories) {
-            Ok(()) => surface.present_paint(),
-            Err(err) => log_overlay_error(&format!("draw_bar failed: {err}")),
+fn flush_paint(hwnd: HWND) {
+    if hwnd.0 != 0 {
+        unsafe {
+            let _ = UpdateWindow(hwnd);
         }
     }
 }
 
-fn present_menu(st: &OverlayState) {
+fn present_bar(st: &OverlayState) -> HWND {
+    let (Some(surface), Some(factories)) = (st.bar.as_ref(), st.factories.as_ref()) else {
+        return HWND(0);
+    };
+    unsafe {
+        match draw_bar(st, surface, factories) {
+            Ok(()) => {
+                surface.present_paint();
+                surface.hwnd
+            }
+            Err(err) => {
+                log_overlay_error(&format!("draw_bar failed: {err}"));
+                HWND(0)
+            }
+        }
+    }
+}
+
+fn present_menu(st: &OverlayState) -> HWND {
     let (Some(surface), Some(factories)) = (st.menu.as_ref(), st.factories.as_ref()) else {
-        return;
+        return HWND(0);
     };
     unsafe {
         match draw_menu(st, surface, factories) {
-            Ok(()) => surface.present_paint(),
-            Err(err) => log_overlay_error(&format!("draw_menu failed: {err}")),
+            Ok(()) => {
+                surface.present_paint();
+                surface.hwnd
+            }
+            Err(err) => {
+                log_overlay_error(&format!("draw_menu failed: {err}"));
+                HWND(0)
+            }
         }
     }
 }
@@ -1360,7 +1397,7 @@ fn position_menu(st: &OverlayState) {
     }
 }
 
-unsafe fn apply_dwm_acrylic(hwnd: HWND) {
+unsafe fn apply_dwm_acrylic(hwnd: HWND, gradient_color: u32) {
     let margins = MARGINS {
         cxLeftWidth: -1,
         cxRightWidth: -1,
@@ -1382,13 +1419,38 @@ unsafe fn apply_dwm_acrylic(hwnd: HWND) {
         (&round as *const i32).cast::<c_void>(),
         size_of::<i32>() as u32,
     );
-    let acrylic = DWMSBT_TRANSIENTWINDOW;
-    let _ = DwmSetWindowAttribute(
-        hwnd,
-        DWMWA_SYSTEMBACKDROP_TYPE,
-        (&acrylic as *const i32).cast::<c_void>(),
-        size_of::<i32>() as u32,
-    );
+
+    // DWMSBT_TRANSIENTWINDOW renders flat gray on WS_EX_NOACTIVATE popups; use
+    // SetWindowCompositionAttribute (ACCENT_ENABLE_ACRYLICBLURBEHIND) for live blur.
+    let mut applied = false;
+    let user32_name = wide_null("user32.dll");
+    if let Ok(user32) = GetModuleHandleW(PCWSTR(user32_name.as_ptr())) {
+        if let Some(proc_addr) = GetProcAddress(user32, "SetWindowCompositionAttribute") {
+            let set_wca: SetWindowCompositionAttributeFn = std::mem::transmute(proc_addr);
+            let mut policy = AccentPolicy {
+                accent_state: ACCENT_ENABLE_ACRYLICBLURBEHIND,
+                accent_flags: ACCENT_FLAG_DRAW_ALL_BORDERS,
+                gradient_color,
+                animation_id: 0,
+            };
+            let mut data = WindowCompositionAttribData {
+                attribute: WCA_ACCENT_POLICY,
+                data: (&mut policy as *mut AccentPolicy).cast::<c_void>(),
+                size_of_data: size_of::<AccentPolicy>(),
+            };
+            applied = set_wca(hwnd, &mut data).as_bool();
+        }
+    }
+
+    if !applied {
+        let acrylic = DWMSBT_TRANSIENTWINDOW;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            (&acrylic as *const i32).cast::<c_void>(),
+            size_of::<i32>() as u32,
+        );
+    }
 }
 
 unsafe fn register_class(hinstance: HINSTANCE, name: &str, proc: WNDPROC) {
@@ -1403,7 +1465,12 @@ unsafe fn register_class(hinstance: HINSTANCE, name: &str, proc: WNDPROC) {
     let _ = RegisterClassW(&wc);
 }
 
-unsafe fn create_acrylic_popup(hinstance: HINSTANCE, class: &str, owner: HWND) -> HWND {
+unsafe fn create_acrylic_popup(
+    hinstance: HINSTANCE,
+    class: &str,
+    owner: HWND,
+    gradient_color: u32,
+) -> HWND {
     let class_w = wide_null(class);
     let hwnd = CreateWindowExW(
         WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
@@ -1420,7 +1487,7 @@ unsafe fn create_acrylic_popup(hinstance: HINSTANCE, class: &str, owner: HWND) -
         std::ptr::null(),
     );
     if hwnd.0 != 0 {
-        apply_dwm_acrylic(hwnd);
+        apply_dwm_acrylic(hwnd, gradient_color);
     }
     hwnd
 }
@@ -1549,6 +1616,8 @@ fn menu_total_height(entries: &[MenuEntry], s: f32) -> f32 {
 fn toggle_menu(kind: MenuKind, anchor_rect: D2D_RECT_F) {
     let mut show_hwnd = HWND(0);
     let mut hide_hwnd = HWND(0);
+    let mut bar_flush = HWND(0);
+    let mut menu_flush = HWND(0);
     STATE.with(|s| {
         let mut st = s.borrow_mut();
         if st.menu_kind == Some(kind) {
@@ -1557,7 +1626,7 @@ fn toggle_menu(kind: MenuKind, anchor_rect: D2D_RECT_F) {
             st.menu_hover = None;
             st.menu_scroll = 0.0;
             hide_hwnd = st.menu.as_ref().map(|m| m.hwnd).unwrap_or(HWND(0));
-            present_bar(&st);
+            bar_flush = present_bar(&st);
             return;
         }
         let Some(factories) = st.factories.clone() else {
@@ -1597,8 +1666,8 @@ fn toggle_menu(kind: MenuKind, anchor_rect: D2D_RECT_F) {
         st.menu_content_h = content_h;
         st.last_bar_input = Some(Instant::now());
         position_menu(&st);
-        present_menu(&st);
-        present_bar(&st);
+        menu_flush = present_menu(&st);
+        bar_flush = present_bar(&st);
         show_hwnd = menu_hwnd;
     });
     unsafe {
@@ -1618,10 +1687,13 @@ fn toggle_menu(kind: MenuKind, anchor_rect: D2D_RECT_F) {
             );
         }
     }
+    flush_paint(menu_flush);
+    flush_paint(bar_flush);
 }
 
 fn hide_menu_inner() -> bool {
     let mut hide_hwnd = HWND(0);
+    let mut bar_flush = HWND(0);
     let was_open = STATE.with(|s| {
         let mut st = s.borrow_mut();
         if st.menu_kind.is_none() {
@@ -1633,7 +1705,7 @@ fn hide_menu_inner() -> bool {
         st.menu_scroll = 0.0;
         st.menu_content_h = 0.0;
         hide_hwnd = st.menu.as_ref().map(|m| m.hwnd).unwrap_or(HWND(0));
-        present_bar(&st);
+        bar_flush = present_bar(&st);
         true
     });
     if hide_hwnd.0 != 0 {
@@ -1641,6 +1713,7 @@ fn hide_menu_inner() -> bool {
             let _ = ShowWindow(hide_hwnd, SW_HIDE);
         }
     }
+    flush_paint(bar_flush);
     was_open
 }
 
@@ -1672,6 +1745,7 @@ pub fn set_player_context(
     has_next_episode: bool,
     external_uri: Option<String>,
 ) {
+    let mut bar_flush = HWND(0);
     STATE.with(|s| {
         let mut st = s.borrow_mut();
         let changed = st.title != title
@@ -1682,13 +1756,15 @@ pub fn set_player_context(
         st.has_next_episode = has_next_episode;
         st.external_uri = external_uri;
         if changed && st.initialized && st.bar_visible {
-            present_bar(&st);
+            bar_flush = present_bar(&st);
         }
     });
+    flush_paint(bar_flush);
 }
 
 /// Updates only the displayed title on the fullscreen control bar.
 pub fn set_title(title: &str) {
+    let mut bar_flush = HWND(0);
     STATE.with(|s| {
         let mut st = s.borrow_mut();
         if st.title == title {
@@ -1696,9 +1772,10 @@ pub fn set_title(title: &str) {
         }
         st.title = title.to_string();
         if st.initialized && st.bar_visible {
-            present_bar(&st);
+            bar_flush = present_bar(&st);
         }
     });
+    flush_paint(bar_flush);
 }
 
 /// Creates the overlay windows and rendering surfaces on first use.
@@ -1718,8 +1795,9 @@ pub fn ensure_created(parent: HWND) {
             register_class(hinstance, BAR_CLASS, Some(bar_wndproc));
             register_class(hinstance, MENU_CLASS, Some(menu_wndproc));
             register_class(hinstance, FLASH_CLASS, Some(flash_wndproc));
-            let bar_hwnd = create_acrylic_popup(hinstance, BAR_CLASS, parent);
-            let menu_hwnd = create_acrylic_popup(hinstance, MENU_CLASS, parent);
+            let bar_hwnd = create_acrylic_popup(hinstance, BAR_CLASS, parent, ACRYLIC_BAR_GRADIENT);
+            let menu_hwnd =
+                create_acrylic_popup(hinstance, MENU_CLASS, parent, ACRYLIC_MENU_GRADIENT);
             let flash_hwnd = create_layered_popup(hinstance, FLASH_CLASS, parent);
             if bar_hwnd.0 == 0 || menu_hwnd.0 == 0 || flash_hwnd.0 == 0 {
                 tracing::warn!("overlay: failed to create overlay windows");
@@ -1757,6 +1835,8 @@ pub fn ensure_created(parent: HWND) {
 /// Repositions the overlay windows to the parent client area and recreates
 /// rendering surfaces when the pixel dimensions or DPI changed.
 pub fn sync_to_client_area() {
+    let mut bar_flush = HWND(0);
+    let mut menu_flush = HWND(0);
     STATE.with(|s| {
         let mut st = s.borrow_mut();
         if !st.initialized {
@@ -1809,15 +1889,17 @@ pub fn sync_to_client_area() {
         }
         position_windows(&st);
         if st.bar_visible {
-            present_bar(&st);
+            bar_flush = present_bar(&st);
         }
         if st.menu_kind.is_some() {
-            present_menu(&st);
+            menu_flush = present_menu(&st);
         }
         if st.flash_start.is_some() {
             present_flash(&st, 1.0);
         }
     });
+    flush_paint(bar_flush);
+    flush_paint(menu_flush);
 }
 
 /// Shows or hides the DWM Acrylic control bar cleanly (keeping it open while a
@@ -1826,6 +1908,7 @@ pub fn set_bar_visible(visible: bool) {
     let mut hwnd = HWND(0);
     let mut do_show = false;
     let mut do_hide = false;
+    let mut bar_flush = HWND(0);
     STATE.with(|s| {
         let mut st = s.borrow_mut();
         if !st.initialized || st.bar.is_none() {
@@ -1842,7 +1925,7 @@ pub fn set_bar_visible(visible: bool) {
             st.volume = crate::player::volume();
             st.speed = crate::player::speed();
             do_show = true;
-            present_bar(&st);
+            bar_flush = present_bar(&st);
         } else {
             do_hide = true;
         }
@@ -1866,11 +1949,13 @@ pub fn set_bar_visible(visible: bool) {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
     }
+    flush_paint(bar_flush);
 }
 
 /// Updates playback progress, volume, mute, and speed state and redraws the bar
 /// when anything visible changed.
 pub fn update_progress(pos: f64, dur: f64, playing: bool) {
+    let mut bar_flush = HWND(0);
     STATE.with(|s| {
         let mut st = s.borrow_mut();
         if !st.initialized {
@@ -1904,9 +1989,10 @@ pub fn update_progress(pos: f64, dur: f64, playing: bool) {
         st.drawn_speed_x100 = speed_x100;
         st.drawn_dur = dur;
         if st.bar_visible {
-            present_bar(&st);
+            bar_flush = present_bar(&st);
         }
     });
+    flush_paint(bar_flush);
 }
 
 /// Flashes the large center play/pause glyph (WMP-style pause feedback).
@@ -2040,26 +2126,28 @@ fn paint_surface(hwnd: HWND) {
         let hdc = BeginPaint(hwnd, &mut ps);
         if hdc.0 != 0 {
             STATE.with(|s| {
-                let st = s.borrow();
-                let surface = if st.bar.as_ref().map(|b| b.hwnd) == Some(hwnd) {
-                    st.bar.as_ref()
-                } else if st.menu.as_ref().map(|m| m.hwnd) == Some(hwnd) {
-                    st.menu.as_ref()
-                } else {
-                    None
-                };
-                if let Some(surface) = surface {
-                    let _ = BitBlt(
-                        hdc,
-                        0,
-                        0,
-                        surface.width,
-                        surface.height,
-                        surface.mem_dc,
-                        0,
-                        0,
-                        SRCCOPY,
-                    );
+                // Use try_borrow so OS-initiated WM_PAINT can never panic on re-entrancy.
+                if let Ok(st) = s.try_borrow() {
+                    let surface = if st.bar.as_ref().map(|b| b.hwnd) == Some(hwnd) {
+                        st.bar.as_ref()
+                    } else if st.menu.as_ref().map(|m| m.hwnd) == Some(hwnd) {
+                        st.menu.as_ref()
+                    } else {
+                        None
+                    };
+                    if let Some(surface) = surface {
+                        let _ = BitBlt(
+                            hdc,
+                            0,
+                            0,
+                            surface.width,
+                            surface.height,
+                            surface.mem_dc,
+                            0,
+                            0,
+                            SRCCOPY,
+                        );
+                    }
                 }
             });
         }
@@ -2097,6 +2185,7 @@ unsafe extern "system" fn bar_wndproc(
         WM_ERASEBKGND => return LRESULT(1),
         WM_MOUSEMOVE => {
             let (fx, fy) = mouse_xy(lparam);
+            let mut bar_flush = HWND(0);
             STATE.with(|s| {
                 let mut st = s.borrow_mut();
                 if st.bar.as_ref().map(|b| b.hwnd) != Some(hwnd) {
@@ -2119,7 +2208,7 @@ unsafe extern "system" fn bar_wndproc(
                     let track = &layout.seek_track;
                     st.drag_fraction =
                         ((fx - track.left) / (track.right - track.left)).clamp(0.0, 1.0);
-                    present_bar(&st);
+                    bar_flush = present_bar(&st);
                     return;
                 }
                 if st.dragging_volume {
@@ -2128,7 +2217,7 @@ unsafe extern "system" fn bar_wndproc(
                     crate::player::set_volume(frac as f64);
                     st.volume = frac as f64;
                     st.muted = crate::player::is_muted();
-                    present_bar(&st);
+                    bar_flush = present_bar(&st);
                     return;
                 }
                 let new_hover = hit_test(&layout, fx, fy);
@@ -2139,15 +2228,17 @@ unsafe extern "system" fn bar_wndproc(
                     st.hover = new_hover;
                     st.seek_hover = seek_hover;
                     st.vol_hover = vol_hover;
-                    present_bar(&st);
+                    bar_flush = present_bar(&st);
                 }
             });
+            flush_paint(bar_flush);
             return LRESULT(0);
         }
         WM_LBUTTONDOWN => {
             let (fx, fy) = mouse_xy(lparam);
             let mut capture = false;
             let mut close_menu = false;
+            let mut bar_flush = HWND(0);
             STATE.with(|s| {
                 let mut st = s.borrow_mut();
                 if st.bar.as_ref().map(|b| b.hwnd) != Some(hwnd) {
@@ -2173,7 +2264,7 @@ unsafe extern "system" fn bar_wndproc(
                     st.drag_fraction =
                         ((fx - track.left) / (track.right - track.left)).clamp(0.0, 1.0);
                     capture = true;
-                    present_bar(&st);
+                    bar_flush = present_bar(&st);
                 } else if in_rect(&layout.vol_hit, fx, fy) {
                     close_menu = st.menu_kind.is_some();
                     let vtrack = &layout.vol_track;
@@ -2183,18 +2274,19 @@ unsafe extern "system" fn bar_wndproc(
                     st.volume = frac as f64;
                     st.muted = crate::player::is_muted();
                     capture = true;
-                    present_bar(&st);
+                    bar_flush = present_bar(&st);
                 } else if let Some(button) = hit_test(&layout, fx, fy) {
                     if button.menu_kind().is_none() {
                         close_menu = st.menu_kind.is_some();
                     }
                     st.pressed = Some(button);
                     st.hover = Some(button);
-                    present_bar(&st);
+                    bar_flush = present_bar(&st);
                 } else {
                     close_menu = st.menu_kind.is_some();
                 }
             });
+            flush_paint(bar_flush);
             if close_menu {
                 hide_menu_inner();
             }
@@ -2210,6 +2302,7 @@ unsafe extern "system" fn bar_wndproc(
             let mut open_menu: Option<(MenuKind, D2D_RECT_F)> = None;
             let mut ext_uri: Option<String> = None;
             let mut release = false;
+            let mut bar_flush = HWND(0);
             STATE.with(|s| {
                 let mut st = s.borrow_mut();
                 if st.bar.as_ref().map(|b| b.hwnd) != Some(hwnd) {
@@ -2235,7 +2328,7 @@ unsafe extern "system" fn bar_wndproc(
                     let dur = st.dur;
                     st.hover = hit_test(&layout, fx, fy);
                     st.seek_hover = in_rect(&layout.seek_hit, fx, fy);
-                    present_bar(&st);
+                    bar_flush = present_bar(&st);
                     if dur > 1.0 {
                         crate::player::seek_to_seconds(fraction * dur);
                     }
@@ -2246,7 +2339,7 @@ unsafe extern "system" fn bar_wndproc(
                     release = true;
                     st.hover = hit_test(&layout, fx, fy);
                     st.vol_hover = in_rect(&layout.vol_hit, fx, fy);
-                    present_bar(&st);
+                    bar_flush = present_bar(&st);
                     return;
                 }
                 let pressed = st.pressed.take();
@@ -2284,8 +2377,9 @@ unsafe extern "system" fn bar_wndproc(
                         }
                     }
                 }
-                present_bar(&st);
+                bar_flush = present_bar(&st);
             });
+            flush_paint(bar_flush);
             if release {
                 let _ = ReleaseCapture();
             }
@@ -2328,6 +2422,7 @@ unsafe extern "system" fn menu_wndproc(
         WM_ERASEBKGND => return LRESULT(1),
         WM_MOUSEMOVE => {
             let (_fx, fy) = mouse_xy(lparam);
+            let mut menu_flush = HWND(0);
             STATE.with(|s| {
                 let mut st = s.borrow_mut();
                 if st.menu.as_ref().map(|m| m.hwnd) != Some(hwnd) {
@@ -2337,13 +2432,15 @@ unsafe extern "system" fn menu_wndproc(
                 let new_hover = menu_row_at(&st, fy);
                 if new_hover != st.menu_hover {
                     st.menu_hover = new_hover;
-                    present_menu(&st);
+                    menu_flush = present_menu(&st);
                 }
             });
+            flush_paint(menu_flush);
             return LRESULT(0);
         }
         WM_MOUSEWHEEL => {
             let delta = (wparam.0 >> 16) as i16 as f32;
+            let mut menu_flush = HWND(0);
             STATE.with(|s| {
                 let mut st = s.borrow_mut();
                 if st.menu.as_ref().map(|m| m.hwnd) != Some(hwnd) {
@@ -2357,10 +2454,11 @@ unsafe extern "system" fn menu_wndproc(
                     let next = (st.menu_scroll - step).clamp(0.0, max_scroll);
                     if (next - st.menu_scroll).abs() > 0.5 {
                         st.menu_scroll = next;
-                        present_menu(&st);
+                        menu_flush = present_menu(&st);
                     }
                 }
             });
+            flush_paint(menu_flush);
             return LRESULT(0);
         }
         WM_LBUTTONDOWN => {
@@ -2392,11 +2490,13 @@ unsafe extern "system" fn menu_wndproc(
                 MenuAction::None => {}
                 MenuAction::SetSpeed(val) => {
                     crate::player::set_speed(val);
+                    let mut bar_flush = HWND(0);
                     STATE.with(|s| {
                         let mut st = s.borrow_mut();
                         st.speed = val;
-                        present_bar(&st);
+                        bar_flush = present_bar(&st);
                     });
+                    flush_paint(bar_flush);
                 }
                 MenuAction::SelectAudio(id) => {
                     crate::player::select_audio_track(id);
