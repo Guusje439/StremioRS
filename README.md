@@ -56,7 +56,7 @@
 ### Option 2: MSIX Package (GitHub Actions / Releases)
 1. Download `StremioRS-*-x64.msix` (and `StremioRS-Test-Certificate.cer` for self-signed builds) from [GitHub Actions](https://github.com/Guusje439/StremioRS/actions/workflows/windows-installer.yml) or [Releases](https://github.com/Guusje439/StremioRS/releases).
 2. For self-signed builds, install `StremioRS-Test-Certificate.cer` into **Local Machine → Trusted Root Certification Authorities** (and **Trusted People**).
-3. Double-click the `.msix` package (or run `Add-AppxPackage .\StremioRS-1.0.1.0-x64.msix`).
+3. Double-click the `.msix` package (or run `Add-AppxPackage .\StremioRS-1.0.2.0-x64.msix`).
 
 ### Option 3: Build from Source
 
@@ -97,6 +97,8 @@ StremioRS/
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — How to build, test, and submit pull requests.
 - [`CHANGELOG.md`](CHANGELOG.md) — Version history and notable changes.
 - [`SECURITY.md`](SECURITY.md) — Security reporting policy.
+- [`PRIVACY.md`](PRIVACY.md) — Privacy policy and local/third-party data disclosures.
+- [`packaging/MICROSOFT_STORE.md`](packaging/MICROSOFT_STORE.md) — Microsoft Store Partner Center publishing guide.
 
 ## License
 

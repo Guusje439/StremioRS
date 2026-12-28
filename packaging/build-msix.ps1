@@ -12,6 +12,7 @@ param(
     [string]$PackageName = "",
     [string]$Publisher = "",
     [string]$PublisherDisplayName = "",
+    [string]$DisplayName = "",
     [string]$OutputFileName = ""
 )
 
@@ -36,10 +37,11 @@ if (-not [System.IO.Path]::IsPathRooted($OutputDirectory)) {
 $releaseDirectory = Join-Path $TargetDirectory (Join-Path $TargetTriple $Configuration)
 $executable = Join-Path $releaseDirectory "stremio-winui.exe"
 $bootstrap = Join-Path $releaseDirectory "Microsoft.WindowsAppRuntime.Bootstrap.dll"
-foreach ($file in @($executable, $bootstrap)) {
-    if (-not (Test-Path $file)) {
-        throw "Required release file not found: $file"
-    }
+if (-not (Test-Path $executable)) {
+    throw "Required release file not found: $executable"
+}
+if (-not $Unsigned -and -not (Test-Path $bootstrap)) {
+    throw "Required release file not found: $bootstrap"
 }
 
 $staging = Join-Path $OutputDirectory "staging"
@@ -49,10 +51,16 @@ if (Test-Path $staging) {
 }
 New-Item -ItemType Directory -Force -Path $assets | Out-Null
 Copy-Item $executable $staging
-Copy-Item $bootstrap $staging
+if (-not $Unsigned) {
+    Copy-Item $bootstrap $staging
+}
 $libmpv = Join-Path $releaseDirectory "libmpv-2.dll"
 if (Test-Path $libmpv) {
     Copy-Item $libmpv $staging
+}
+$licenseFile = Join-Path $root "LICENSE"
+if (Test-Path $licenseFile) {
+    Copy-Item $licenseFile $staging
 }
 Copy-Item (Join-Path $PSScriptRoot "assets\*") $assets -Recurse
 
@@ -66,6 +74,13 @@ if (-not [string]::IsNullOrWhiteSpace($Publisher)) {
 }
 if (-not [string]::IsNullOrWhiteSpace($PublisherDisplayName)) {
     $manifestDocument.Package.Properties.PublisherDisplayName = $PublisherDisplayName
+}
+if (-not [string]::IsNullOrWhiteSpace($DisplayName)) {
+    $manifestDocument.Package.Properties.DisplayName = $DisplayName
+    $visualElements = $manifestDocument.SelectSingleNode('//*[local-name()="VisualElements"]')
+    if ($visualElements) {
+        $visualElements.SetAttribute('DisplayName', $DisplayName)
+    }
 }
 $effectivePackageName = $manifestDocument.Package.Identity.Name
 $manifest = $manifestDocument.OuterXml
@@ -126,7 +141,7 @@ if ($LASTEXITCODE -ne 0 -or -not (Test-Path $msix)) {
 }
 
 if ($Unsigned) {
-    Write-Host "Built unsigned MSIX package: $msix"
+    Write-Host "Built unsigned MSIX package for Microsoft Store submission: $msix"
     Write-Output $msix
     return
 }
