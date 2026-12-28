@@ -8,7 +8,7 @@
       <img src="https://github.com/Guusje439/StremioRS/actions/workflows/windows-installer.yml/badge.svg" alt="Windows Installer CI" />
     </a>
     <a href="LICENSE">
-      <img src="https://img.shields.io/badge/license-MIT-7b5bf5.svg" alt="MIT License" />
+      <img src="https://img.shields.io/badge/license-GPL--3.0-blue.svg" alt="GNU GPL v3 License" />
     </a>
     <img src="https://img.shields.io/badge/platform-Windows%2011%20x64-0078d4.svg" alt="Windows 11 x64" />
     <img src="https://img.shields.io/badge/rust-1.100.0-dea584.svg" alt="Rust 1.100.0" />
@@ -100,4 +100,4 @@ StremioRS/
 
 ## License
 
-Licensed under the [MIT License](LICENSE).
+Licensed under the [GNU General Public License v3](LICENSE).

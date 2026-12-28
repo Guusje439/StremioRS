@@ -38,7 +38,7 @@ StremioRS/
 ├── CODE_OF_CONDUCT.md                            # Community guidelines
 ├── CONTRIBUTING.md                               # Build, test, and PR instructions
 ├── HANDOFF.md                                    # This architecture & roadmap handoff
-├── LICENSE                                       # MIT License
+├── LICENSE                                       # GNU General Public License v3
 ├── README.md                                     # Project homepage
 ├── SECURITY.md                                   # Vulnerability reporting policy
 ├── rust-toolchain.toml                           # Pins Rust 1.100.0 + rustfmt
