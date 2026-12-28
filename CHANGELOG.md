@@ -4,6 +4,19 @@ All notable changes to **StremioRS** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.2] - 2026-12-28
+
+### Added
+- `PRIVACY.md` privacy policy documenting local-only storage (`%LOCALAPPDATA%\StremioRS\`), optional Stremio API sync, and direct third-party addon requests.
+- `packaging/MICROSOFT_STORE.md` Partner Center publishing guide, copy-paste listing metadata, compliance checklist, and CI automation instructions.
+- `.github/workflows/store-publish.yml` manual workflow to build identity-bound unsigned Microsoft Store MSIX packages and optionally upload them via `microsoft/microsoft-store-apppublisher@v1.4` (`msstore` CLI).
+
+### Changed
+- Changed repository license to **GNU General Public License v3 (`GPL-3.0-only`)** for compatibility with bundled `libmpv-2.dll`.
+- Updated `packaging/AppxManifest.xml` to version `1.0.2.0`, refreshed description, and declared `Wide310x150Logo.png` as `<uap:DefaultTile>`.
+- Updated `packaging/build-msix.ps1` to support `-DisplayName`, omit `Microsoft.WindowsAppRuntime.Bootstrap.dll` from unsigned Store MSIX packages, and bundle `LICENSE`.
+- Restored unsigned Microsoft Store MSIX packaging in `.github/workflows/release.yml` with optional `MSSTORE_*` secrets.
+
 ## [1.0.1] - 2026-12-27
 
 ### Added

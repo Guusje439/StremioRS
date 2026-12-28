@@ -1,0 +1,187 @@
+name: Microsoft Store Publish
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to package for Microsoft Store (e.g. v1.0.2)"
+        required: true
+        type: string
+      upload_to_store:
+        description: "Upload MSIX to Partner Center via msstore CLI (requires initial Store submission & Entra ID secrets)"
+        required: false
+        default: false
+        type: boolean
+      commit_submission:
+        description: "Commit submission for certification automatically (if false, leaves submission as draft via --noCommit)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  GIT_DEFAULT_HASH: sha256
+
+jobs:
+  store-publish:
+    name: Build & Publish Microsoft Store MSIX
+    runs-on: windows-latest
+    steps:
+      - name: Validate required Store secrets
+        shell: pwsh
+        env:
+          UPLOAD_TO_STORE: ${{ inputs.upload_to_store }}
+          MSSTORE_IDENTITY_NAME: ${{ secrets.MSSTORE_IDENTITY_NAME }}
+          MSSTORE_PUBLISHER: ${{ secrets.MSSTORE_PUBLISHER }}
+          MSSTORE_PUBLISHER_DISPLAY_NAME: ${{ secrets.MSSTORE_PUBLISHER_DISPLAY_NAME }}
+          MSSTORE_TENANT_ID: ${{ secrets.MSSTORE_TENANT_ID }}
+          MSSTORE_SELLER_ID: ${{ secrets.MSSTORE_SELLER_ID }}
+          MSSTORE_CLIENT_ID: ${{ secrets.MSSTORE_CLIENT_ID }}
+          MSSTORE_CLIENT_SECRET: ${{ secrets.MSSTORE_CLIENT_SECRET }}
+          MSSTORE_PRODUCT_ID: ${{ secrets.MSSTORE_PRODUCT_ID }}
+        run: |
+          $missing = @()
+          foreach ($name in @('MSSTORE_IDENTITY_NAME', 'MSSTORE_PUBLISHER', 'MSSTORE_PUBLISHER_DISPLAY_NAME')) {
+            if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
+              $missing += $name
+            }
+          }
+          if ($env:UPLOAD_TO_STORE -eq 'true') {
+            foreach ($name in @('MSSTORE_TENANT_ID', 'MSSTORE_SELLER_ID', 'MSSTORE_CLIENT_ID', 'MSSTORE_CLIENT_SECRET', 'MSSTORE_PRODUCT_ID')) {
+              if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
+                $missing += $name
+              }
+            }
+          }
+          if ($missing.Count -gt 0) {
+            throw "Missing required repository secrets: $($missing -join ', '). See packaging/MICROSOFT_STORE.md for setup instructions."
+          }
+
+      - name: Check out release tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
+          fetch-depth: 1
+
+      - name: Install Rust 1.100.0
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-msix
+
+      - name: Build release executable
+        shell: pwsh
+        run: cargo build -p stremio-winui --target x86_64-pc-windows-msvc --release
+
+      - name: Bundle libmpv-2.dll (WASAPI + full codec support)
+        shell: pwsh
+        run: |
+          $destDir = 'target/x86_64-pc-windows-msvc/release'
+          $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest' -Headers @{ 'User-Agent' = 'StremioRS-CI' }
+          $asset = $release.assets | Where-Object { $_.name -match '^mpv-dev-x86_64-\d{8}-git-.*\.7z$' } | Select-Object -First 1
+          if (-not $asset) {
+            throw 'Unable to locate mpv-dev-x86_64 archive in shinchiro/mpv-winbuild-cmake latest release'
+          }
+          $archive = Join-Path $env:RUNNER_TEMP $asset.name
+          $extract = Join-Path $env:RUNNER_TEMP 'libmpv-extract'
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $archive
+          7z x $archive "-o$extract" -y | Out-Null
+          $dll = Get-ChildItem -Path $extract -Filter 'libmpv-2.dll' -Recurse | Select-Object -First 1
+          if (-not $dll) {
+            throw 'libmpv-2.dll not found inside mpv-dev archive'
+          }
+          Copy-Item -Force $dll.FullName (Join-Path $destDir 'libmpv-2.dll')
+          Write-Host "Bundled $($dll.Name) ($($dll.Length) bytes) from $($asset.name)"
+
+      - name: Build unsigned Store MSIX
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          MSSTORE_IDENTITY_NAME: ${{ secrets.MSSTORE_IDENTITY_NAME }}
+          MSSTORE_PUBLISHER: ${{ secrets.MSSTORE_PUBLISHER }}
+          MSSTORE_PUBLISHER_DISPLAY_NAME: ${{ secrets.MSSTORE_PUBLISHER_DISPLAY_NAME }}
+          MSSTORE_DISPLAY_NAME: ${{ secrets.MSSTORE_DISPLAY_NAME }}
+        run: |
+          $cleanVer = ($env:INPUT_TAG -replace '^v', '')
+          if ($cleanVer -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Expected tag in vMAJOR.MINOR.PATCH format (e.g. v1.0.2), got '$env:INPUT_TAG'"
+          }
+          $msixVer = "$cleanVer.0"
+          New-Item -ItemType Directory -Force -Path 'artifacts' | Out-Null
+          $storeParams = @{
+            TargetTriple = 'x86_64-pc-windows-msvc'
+            OutputDirectory = 'artifacts'
+            Unsigned = $true
+            Version = $msixVer
+            PackageName = $env:MSSTORE_IDENTITY_NAME
+            Publisher = $env:MSSTORE_PUBLISHER
+            PublisherDisplayName = $env:MSSTORE_PUBLISHER_DISPLAY_NAME
+            OutputFileName = "StremioRS-$msixVer-x64-store-unsigned.msix"
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:MSSTORE_DISPLAY_NAME)) {
+            $storeParams.DisplayName = $env:MSSTORE_DISPLAY_NAME
+          }
+          & ./packaging/build-msix.ps1 @storeParams
+
+      - name: Upload Store MSIX artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: stremio-rs-windows-x64-store-msix
+          path: artifacts/*-store-unsigned.msix
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+      - name: Set up Microsoft Store Developer CLI
+        if: ${{ inputs.upload_to_store }}
+        uses: microsoft/microsoft-store-apppublisher@v1.4
+
+      - name: Configure Microsoft Store credentials
+        if: ${{ inputs.upload_to_store }}
+        shell: pwsh
+        env:
+          MSSTORE_TENANT_ID: ${{ secrets.MSSTORE_TENANT_ID }}
+          MSSTORE_SELLER_ID: ${{ secrets.MSSTORE_SELLER_ID }}
+          MSSTORE_CLIENT_ID: ${{ secrets.MSSTORE_CLIENT_ID }}
+          MSSTORE_CLIENT_SECRET: ${{ secrets.MSSTORE_CLIENT_SECRET }}
+        run: |
+          & msstore reconfigure `
+            --tenantId $env:MSSTORE_TENANT_ID `
+            --sellerId $env:MSSTORE_SELLER_ID `
+            --clientId $env:MSSTORE_CLIENT_ID `
+            --clientSecret $env:MSSTORE_CLIENT_SECRET
+          if ($LASTEXITCODE -ne 0) {
+            throw "msstore reconfigure failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Upload MSIX to Partner Center
+        if: ${{ inputs.upload_to_store }}
+        shell: pwsh
+        env:
+          MSSTORE_PRODUCT_ID: ${{ secrets.MSSTORE_PRODUCT_ID }}
+          COMMIT_SUBMISSION: ${{ inputs.commit_submission }}
+        run: |
+          $msixFile = Get-ChildItem -Path 'artifacts' -Filter '*-store-unsigned.msix' -File | Select-Object -First 1
+          if (-not $msixFile) {
+            throw 'Unsigned Store MSIX not found in artifacts/'
+          }
+          $publishArgs = @(
+            $msixFile.FullName,
+            '--appId', $env:MSSTORE_PRODUCT_ID,
+            '--uploadTimeout', '300'
+          )
+          if ($env:COMMIT_SUBMISSION -ne 'true') {
+            $publishArgs += '--noCommit'
+          }
+          & msstore publish @publishArgs
+          if ($LASTEXITCODE -ne 0) {
+            throw "msstore publish failed with exit code $LASTEXITCODE"
+          }
